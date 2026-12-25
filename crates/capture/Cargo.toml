@@ -1,0 +1,29 @@
+[package]
+name = "tend-capture"
+description = "jot: an offline, tap-driven inbox for the phone, holding its own taskchampion replica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jot"
+path = "src/main.rs"
+
+[dependencies]
+flowmap = { git = "https://github.com/KaheroH/flowmap", rev = "28cce6470efb79c5aebeffef7745fa3311aa57a7" }
+palette = { git = "https://github.com/KaheroH/palette", branch = "root" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+color-eyre = "0.6"
+crossterm = "0.29"
+dirs = "6"
+ratatui = "0.30"
+serde = { version = "1", features = ["derive"] }
+# The replica and the sync client in one: no `task` binary needed on the phone.
+taskchampion = { version = "3.2", default-features = false, features = ["server-sync", "storage-sqlite", "bundled", "tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+toml = "0.9"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-error = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
+uuid = { version = "1", features = ["v4"] }

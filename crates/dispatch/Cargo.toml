@@ -1,0 +1,33 @@
+[package]
+name = "tend-dispatch"
+description = "tend's dispatcher: runs each task type's action when its task is promoted or scheduled, and the built-in paper and book actions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tend"
+path = "src/main.rs"
+
+[dependencies]
+tend = { path = "../tend" }
+flowmap = { git = "https://github.com/KaheroH/flowmap", rev = "28cce6470efb79c5aebeffef7745fa3311aa57a7" }
+palette = { git = "https://github.com/KaheroH/palette", branch = "root" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+color-eyre = "0.6"
+crossterm = "0.29"
+dirs = "6"
+notify = "9"
+ratatui = "0.30"
+regex = "1"
+# ring instead of aws-lc-rs: no cmake/C toolchain in the Nix build, as in ledgerline.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-error = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
+ureq = { version = "3", default-features = false, features = ["json", "gzip", "rustls-no-provider", "rustls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }

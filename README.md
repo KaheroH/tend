@@ -1,0 +1,135 @@
+# tend
+
+Have intention, pay attention. tend links the personal TUIs (forgelink, arrtui, ledgerline, unlisted, and whatever comes next) through Taskwarrior. Things to watch, hear and read are lists that become tasks. Some tasks run a preparation action tied to their type when they do, and server timers add a task for each run, so every piece of automation shows up in forgelink as a task with a result.
+
+The workspace has three crates:
+
+- `crates/tend`: the shared library. UDA names, the registry format, and the action protocol. Every app that joins depends on it.
+- `crates/dispatch` (binary `tend`): the dispatcher service, `tend schedule` for timers, and the built-in paper and book actions.
+- `crates/capture` (binary `jot`): an offline inbox for the phone, holding its own taskchampion replica.
+
+## How a task moves
+
+A task's `tend_stage` says where it is in its life:
+
+```
+inbox   jotted (on the phone, or with w in forgelink), not looked at yet
+list    triaged into a type with m: "a film I want to watch some day"
+task    promoted with +: the dispatcher acts on it now
+```
+
+Triage gives the item a type and moves it to `life.<area>.<slug>` (the type's area), so it lands in forgelink's life areas like any other task. Promoting a list item, or a timer's task coming due, is what makes the dispatcher run the type's action. The result goes back onto the task:
+
+```
+tend_state   running, requested, wanted, grabbed, ready, done, failed
+tend_status  one line from the action ("Radarr: added", "in Jellyfin", "exited 3: oops")
+tend_ref     the app's own id (radarr:42)
+tend_file    a file the action produced (the paper's PDF)
+tend_trace   the trace ID the run logged under, in every app it touched
+```
+
+`ready`, `done` and `failed` are terminal. Any other state is followed: the type's `follow` command runs every `follow_every` until it reaches one. `done` also completes the task. `ready` leaves it open, because the preparation is finished and the watching, listening or reading is yours. `!` in forgelink clears the state, so the next sweep runs it again.
+
+## Registry
+
+`~/.config/tend/registry.toml` (or `$TEND_REGISTRY`) lists every app and the task types it owns. On the personal hosts it's generated from `~/.config/nixos/modules/tend/registry.nix`, and the build fails if it doesn't parse. `tend registry` prints what it declares.
+
+```toml
+[apps.arrtui]
+description = "nixflix"
+host = "htpc"                 # where it runs; forgelink launches over ssh -t from anywhere else
+launch = ["arrtui"]           # empty for headless apps
+units = ["radarr.service"]    # system or user units the Directory shows
+repo = "github.com/KaheroH/arrtui"
+
+[types.film]
+app = "arrtui"
+area = "watching"             # list items live in life.watching.<slug>
+on = "promote"                # promote (default), schedule (timers), or none
+action = ["arrtui", "act", "request", "film"]
+follow = ["arrtui", "act", "status", "film"]
+follow_every = "15m"
+protocol = "json"             # json (default) or exit
+timeout = "2m"                # default 10m
+# timer = "…"                 # for on = "schedule": the timer that adds the tasks
+
+[types."unlisted.attention"]
+app = "unlisted"
+on = "none"                   # only names tasks an app raises for you
+```
+
+## Actions
+
+An action is any command. It gets the task as Taskwarrior JSON on stdin, with `TEND_TRACE_ID` and `TEND_TYPE` in its environment, and prints one outcome as its last line of stdout:
+
+```json
+{"state": "requested", "summary": "Radarr: added", "fields": {"tend_ref": "radarr:42"},
+ "followups": [{"key": "x:1", "description": "Check something by hand", "type": "x.attention",
+                "project": "life.actions.x", "annotation": "…", "due": "2027-01-01T00:00:00Z"}],
+ "settles": ["x.attention"]}
+```
+
+Only `state` is required. `fields` sets UDAs on the task, and a field this replica doesn't know is skipped with a warning (Taskwarrior would otherwise read `name:value` as description text). `followups` are tasks the app needs you to do: they're added once per `key` while one is pending. `settles` names types whose pending follow-ups the run no longer reports, and completes them, so a fixed problem drops off the list by itself.
+
+With `protocol = "exit"` a command that predates tend still works: exit 0 is `done` with the last stdout line as the summary, and anything else is `failed` with the last stderr line.
+
+## Timers
+
+A timer doesn't run the job. Its service runs `tend schedule <type>`, which adds a task scheduled for now under `life.actions.<app>`, and the dispatcher runs it. So every run is on forgelink's plan with its result, a failed run stays visible until it's retried, and a run moved to another day happens then. If a run of that type is already waiting, `tend schedule` adds nothing.
+
+## Dispatcher
+
+`tend dispatch` watches the Taskwarrior database and sweeps when it changes (and every 30 s, for scheduled times passing). It runs up to `max_runs` actions at once and kills any that pass their timeout. After writing results it runs `task sync`, when this replica has a sync server, so the other replicas see them on their next sync.
+
+```
+tend dispatch [--once] [--flow]   --once sweeps, waits for those runs and exits;
+                                  --flow shows the data-flow view
+tend schedule <type> [--at WHEN]  WHEN in Taskwarrior syntax, default now
+tend registry
+tend act paper|book               the built-in actions
+```
+
+Settings are in `~/.config/tend/config.toml` (or `$TEND_CONFIG`), every key optional:
+
+```toml
+max_runs = 4
+sync = "auto"                      # auto (if this replica syncs), on, off
+papers_dir = "/data/media/papers"
+# unpaywall_email = "…"            # Unpaywall requires one; unset skips it
+```
+
+## Built-in actions
+
+`tend act paper` takes an arXiv ID, a DOI or a title from the description. It reads the metadata from arXiv or Crossref, renames the task to the paper's title, sets `author`, and saves an open-access PDF to `papers_dir` when one exists: arXiv's own, Unpaywall's best open-access copy when an email is set, then Crossref's PDF links (often paywalled, so they're tried last). No contact details are sent unless that email is set.
+
+`tend act book` looks the title up on Open Library (`Dune by Frank Herbert` narrows it to an author) and sets `author` and `pages_total`. It doesn't download anything. Readarr, the book counterpart of Radarr, is retired upstream (https://wiki.servarr.com/readarr), so books get metadata only.
+
+## jot
+
+`jot` is the inbox on the phone. It runs in Termux and needs no physical keyboard: everything is a tap (Termux sends touches as mouse events), and text comes from the on-screen keyboard. Notes go into the phone's own taskchampion replica as `tend_stage:inbox` tasks, so it works offline. It syncs with htpc's server at start, two seconds after each save, every five minutes while open, and on Sync. forgelink's Inbox shows the notes after htpc's next sync.
+
+Build it in Termux:
+
+```
+pkg install rust
+cargo install --git https://github.com/KaheroH/tend tend-capture
+```
+
+Then `~/.config/tend/jot.toml`:
+
+```toml
+server_url = "http://<sync-host>:10222"          # the taskchampion-sync-server
+client_id = "…"                                  # the same client ID as the other replicas
+encryption_secret_file = "~/.config/tend/jot-secret"
+# data_dir = "~/.local/share/jot"
+```
+
+The secret file holds the Taskwarrior sync encryption secret (from `secrets/taskwarrior.json` in the NixOS config). Make it mode 600. Until the config exists, notes stay on the phone and the title bar says what's missing.
+
+## Logs
+
+Every binary logs JSON lines to `~/.local/state/tend/logs/` (`tend-dispatch`, `tend-act`, `tend-cli` for `schedule` and `registry`, and `jot`), filtered by `TEND_LOG` (`JOT_LOG` for jot), default `info,tend=debug`. A run's trace ID comes from the promote that started it (forgelink writes it as `tend_trace`) and is passed to the action as `TEND_TRACE_ID`, so one grep for it finds the key press, the dispatcher's decision and the app's own log lines.
+
+## Joining an app
+
+An app joins by adding itself and its types to the registry and, where it has a job to do, accepting the task JSON on stdin and printing an outcome. Rust apps can use the `tend` crate for both (`tend::protocol::read_task`, `tend::Outcome`, `emit`). arrtui (`arrtui act`), unlisted (`scan --outcome`, `mail --outcome`) and ledgerline (`sync --outcome`) are the worked examples.
