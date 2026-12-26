@@ -109,14 +109,19 @@ fn resolve(task: &Value, cfg: &Config) -> Result<Outcome> {
             o.state = State::Ready;
             o.summary = format!("{}{year}: PDF at {}", meta.title, path.display());
             o = o.field(uda::FILE, path.display().to_string());
-            if meta.pages.is_none() {
-                match pdf_pages(&path) {
-                    Ok(n) => {
-                        tracing::info!(pages = n, "no page range from the metadata: counted the PDF's pages");
-                        o = o.field(uda::PAGES_TOTAL, n.to_string());
+            match pdf_counts(&path) {
+                Ok((pages, words)) => {
+                    if meta.pages.is_none() {
+                        tracing::info!(pages, "no page range from the metadata: counted the PDF's pages");
+                        o = o.field(uda::PAGES_TOTAL, pages.to_string());
                     }
-                    Err(e) => tracing::warn!(error = %e, path = %path.display(), "couldn't count the PDF's pages: pages_total left unset"),
+                    if words > 0 {
+                        o = o.field(uda::WORDS_TOTAL, words.to_string());
+                    } else {
+                        tracing::warn!(path = %path.display(), "the PDF has no extractable text (a scan?): words_total left unset, so reading time uses words per page");
+                    }
                 }
+                Err(e) => tracing::warn!(error = %e, path = %path.display(), "couldn't read the PDF: its pages and words are left unset"),
             }
         }
         Ok(None) => {
@@ -229,9 +234,34 @@ fn page_range(s: &str) -> Option<i64> {
 }
 
 /// Pages in a saved PDF, read with lopdf.
-fn pdf_pages(path: &std::path::Path) -> Result<usize> {
+/// The PDF's page count, and the words in its text (references and all), for reading time.
+/// A page whose text doesn't extract counts no words rather than failing the rest.
+#[tracing::instrument(fields(path = %path.display()), ret, err(Display))]
+fn pdf_counts(path: &std::path::Path) -> Result<(usize, usize)> {
     let doc = lopdf::Document::load(path).map_err(|e| eyre!("reading {}: {e}", path.display()))?;
-    Ok(doc.get_pages().len())
+    let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    let mut failed = 0;
+    let words = doc
+        .extract_text_chunks(&pages)
+        .into_iter()
+        .map(|chunk| match chunk {
+            Ok(text) => count_words(&text),
+            Err(_) => {
+                failed += 1;
+                0
+            }
+        })
+        .sum();
+    if failed > 0 {
+        tracing::warn!(failed, pages = pages.len(), "some pages' text didn't extract: their words aren't counted");
+    }
+    Ok((pages.len(), words))
+}
+
+/// Whitespace-separated words with a letter or digit in them, so stray punctuation and
+/// hyphenation marks don't count.
+fn count_words(text: &str) -> usize {
+    text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).count()
 }
 
 /// Unpaywall's best open-access PDF goes first: publisher links in Crossref are often paywalled.
@@ -291,6 +321,11 @@ fn norm(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn words_need_a_letter_or_digit() {
+        assert_eq!(super::count_words("Attention is all  you need. — 2017 ( )"), 6);
+    }
+
     #[test]
     fn page_ranges_count_both_ends() {
         assert_eq!(super::page_range("123-145"), Some(23));

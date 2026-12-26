@@ -180,6 +180,22 @@ impl Split {
             Split::Episodes => "episodes",
         }
     }
+
+    /// What an open session says: `Read Dune`, `Watch Severance`.
+    pub fn verb(self) -> &'static str {
+        match self {
+            Split::Pages => "Read",
+            Split::Episodes => "Watch",
+        }
+    }
+
+    /// Where you stopped, as a session's prompt names it.
+    pub fn place(self) -> &'static str {
+        match self {
+            Split::Pages => "page",
+            Split::Episodes => "episode",
+        }
+    }
 }
 
 impl TaskType {

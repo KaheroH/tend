@@ -28,10 +28,16 @@ pub const TRACE: &str = "tend_trace";
 pub const FILE: &str = "tend_file";
 pub const FROM: &str = "tend_from";
 pub const TO: &str = "tend_to";
+/// On an open reading or watching session: the weekdays it rolls on (`sat,sun`), or `daily`.
+pub const DAYS: &str = "tend_days";
+/// On a finished session or chunk: minutes it took, when given, for measured reading speed.
+pub const MINUTES: &str = "tend_minutes";
 
 pub const AUTHOR: &str = "author";
 pub const PAGES_TOTAL: &str = "pages_total";
 pub const PAGE: &str = "page";
+/// Words in the whole text: counted from a paper's PDF, or set by hand on a book.
+pub const WORDS_TOTAL: &str = "words_total";
 /// The year it came out. Not `year`: Taskwarrior reads `year:1995` as description text rather
 /// than an attribute, so `task modify` would rename the task.
 pub const RELEASED: &str = "released";
@@ -62,6 +68,8 @@ pub const ALL: &[(&str, &str, &str)] = &[
     (FILE, "string", "File"),
     (FROM, "numeric", "From"),
     (TO, "numeric", "To"),
+    (DAYS, "string", "Days"),
+    (MINUTES, "numeric", "Minutes"),
 ];
 
 /// Media metadata and logging UDAs as (name, Taskwarrior type, label).
@@ -69,6 +77,7 @@ pub const MEDIA: &[(&str, &str, &str)] = &[
     (AUTHOR, "string", "Author"),
     (PAGES_TOTAL, "numeric", "Pages"),
     (PAGE, "numeric", "Page"),
+    (WORDS_TOTAL, "numeric", "Words"),
     (RELEASED, "numeric", "Released"),
     (RUNTIME, "numeric", "Runtime"),
     (DIRECTOR, "string", "Director"),
