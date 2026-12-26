@@ -16,6 +16,7 @@ A task's `tend_stage` says where it is in its life:
 inbox   jotted (on the phone, or with w in forgelink), not looked at yet
 list    triaged into a type with m: "a film I want to watch some day"
 task    promoted with +: the dispatcher acts on it now
+logged  watched or read ad hoc (J in forgelink), never listed: only looked up
 ```
 
 Triage gives the item a type and moves it to `life.<area>.<slug>` (the type's area), so it lands in forgelink's life areas like any other task. Promoting a list item, or a timer's task coming due, is what makes the dispatcher run the type's action. The result goes back onto the task:
@@ -29,6 +30,8 @@ tend_trace   the trace ID the run logged under, in every app it touched
 ```
 
 Actions also store what they found about the thing, in shared UDAs every app can read offline (`uda::MEDIA`): `author`, `pages_total`, `released` (the year), `runtime` (minutes; per episode for a series), `director`, `genres`, `overview`, `episodes_total`, `artist`, `tracks`, `venue` and `doi`. The year is `released` rather than `year` because Taskwarrior reads `year:1995` as description text, not an attribute, so `task modify` would rename the task. `page` and `episode` hold how far you've got, and `feelings` (comma-separated) what you logged on finishing it. `words_total` is the words in the whole text, counted from a paper's PDF (or set by hand on a book), for reading time. A chunk of an entry (`pp. 101–200`) carries the span it covers in `tend_from` and `tend_to`. An open session (`Read Dune`) has no span until it's finished: `tend_days` holds the weekdays it rolls on (`sat,sun`, or `daily`), and `tend_minutes` the time it took, when given.
+
+A `logged` entry is never acted on, so nothing is requested or downloaded for it. The dispatcher runs the type's `lookup` once instead, when it has one, and writes its fields and state like an action's, finished entries included (a film logged ad hoc is completed as it's logged). A lookup is never followed, and its `done` doesn't complete the entry.
 
 `ready`, `done` and `failed` are terminal. Any other state is followed: the type's `follow` command runs every `follow_every` until it reaches one. `done` also completes the task. `ready` leaves it open, because the preparation is finished and the watching, listening or reading is yours. `!` in forgelink clears the state, so the next sweep runs it again.
 
@@ -51,6 +54,7 @@ on = "promote"                # promote (default), schedule (timers), or none
 action = ["arrtui", "act", "request", "film"]
 follow = ["arrtui", "act", "status", "film"]
 follow_every = "15m"
+lookup = ["arrtui", "act", "lookup", "film"]   # fields only, for entries logged ad hoc
 protocol = "json"             # json (default) or exit
 timeout = "2m"                # default 10m
 # timer = "…"                 # for on = "schedule": the timer that adds the tasks

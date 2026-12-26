@@ -45,6 +45,14 @@ pub fn decide(task: &Value, ty: &TaskType, now: DateTime<Utc>, ours: bool, follo
     }
     let state = State::parse(taskw::s(task, uda::STATE));
     let stage = taskw::s(task, uda::STAGE);
+    // Logged ad hoc: looked up once, and never acted on or followed, so nothing is requested.
+    if stage == tend::Stage::Logged.as_str() {
+        return match state {
+            None if !ty.lookup.is_empty() => Decision::Run(Job::Lookup),
+            Some(State::Running) => Decision::Rerun,
+            _ => Decision::Skip,
+        };
+    }
     match state {
         None => {
             let due = match ty.on {
@@ -116,7 +124,20 @@ impl Dispatcher {
     /// Look at every pending tend task and start what's due, up to `max_runs` at once.
     #[tracing::instrument(skip(self), fields(reason = %reason, tasks = tracing::field::Empty, started = tracing::field::Empty))]
     pub fn sweep(&mut self, reason: &str) -> Result<usize> {
-        let tasks = self.task.export(&["status:pending", "tend_type.any:"])?;
+        let mut tasks = self.task.export(&["status:pending", "tend_type.any:"])?;
+        // A film logged ad hoc is finished as it's logged, so its lookup is still to run.
+        let logged = self.task.export(&[
+            "status:completed",
+            "tend_type.any:",
+            &format!("{}:{}", uda::STAGE, tend::Stage::Logged),
+            "(",
+            &format!("{}.none:", uda::STATE),
+            "or",
+            &format!("{}:running", uda::STATE),
+            ")",
+        ])?;
+        tracing::debug!(pending = tasks.len(), finished_logged = logged.len(), "swept pending tend tasks, and finished ad hoc ones not yet looked up");
+        tasks.extend(logged);
         let now = Utc::now();
         let mut started = 0;
         for t in &tasks {
@@ -141,7 +162,7 @@ impl Dispatcher {
                         tracing::info!(%uuid, ty = %ty_name, max_runs = self.cfg.max_runs, "due but max_runs reached: waiting for a run to finish");
                         continue;
                     }
-                    if job == Job::Act {
+                    if job != Job::Follow {
                         // Mark it first, so forgelink shows it as running and a sweep woken by
                         // this write doesn't start it twice.
                         self.task.modify(&uuid, &[format!("{}:running", uda::STATE), format!("{}:", uda::STATUS)])?;
@@ -188,12 +209,13 @@ impl Dispatcher {
         for settled in &o.settles {
             self.settle(settled, &o.followups)?;
         }
-        if o.state.is_terminal() {
+        if o.state.is_terminal() || job == Job::Lookup {
             self.followed.remove(&uuid);
         } else {
             self.followed.insert(uuid.clone(), Instant::now());
         }
-        if o.state == State::Done {
+        // A lookup's `done` doesn't finish the entry: you do, when you've read or watched it.
+        if o.state == State::Done && job != Job::Lookup {
             self.task.done(&uuid)?;
         }
         tracing::info!(?job, state = %o.state, prev = ?prev_state, fields = o.fields.len(), followups = o.followups.len(), "outcome written");
@@ -409,6 +431,21 @@ mod tests {
         assert_eq!(decide(&ready, &t, now(), false, true), Decision::Skip);
         let running = json!({"tend_stage": "task", "tend_state": "running"});
         assert_eq!(decide(&running, &t, now(), false, true), Decision::Rerun);
+    }
+
+    #[test]
+    fn logged_entries_are_looked_up_once_and_never_acted_on() {
+        let mut t = ty(Trigger::Promote, true);
+        t.lookup = vec!["z".into()];
+        let logged = json!({"tend_stage": "logged"});
+        assert_eq!(decide(&logged, &t, now(), false, true), Decision::Run(Job::Lookup));
+        let looked = json!({"tend_stage": "logged", "tend_state": "ready"});
+        assert_eq!(decide(&looked, &t, now(), false, true), Decision::Skip);
+        let grabbed = json!({"tend_stage": "logged", "tend_state": "grabbed"});
+        assert_eq!(decide(&grabbed, &t, now(), false, true), Decision::Skip, "never followed");
+        let running = json!({"tend_stage": "logged", "tend_state": "running"});
+        assert_eq!(decide(&running, &t, now(), false, true), Decision::Rerun);
+        assert_eq!(decide(&logged, &ty(Trigger::Promote, true), now(), false, true), Decision::Skip, "no lookup command");
     }
 
     #[test]

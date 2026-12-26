@@ -130,6 +130,10 @@ pub struct TaskType {
     pub on: Trigger,
     #[serde(default)]
     pub action: Vec<String>,
+    /// Fills in an entry logged ad hoc (`tend_stage:logged`): metadata only, never a request or a
+    /// download. Same protocol as `action`. Empty: logged entries of this type keep what you typed.
+    #[serde(default)]
+    pub lookup: Vec<String>,
     /// Run after a non-terminal outcome, every `follow_every`, until a terminal state.
     #[serde(default)]
     pub follow: Vec<String>,

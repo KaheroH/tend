@@ -19,6 +19,8 @@ pub enum Job {
     Act,
     /// The type's `follow`: a check on a run still in progress elsewhere.
     Follow,
+    /// The type's `lookup`: metadata for an entry logged ad hoc, once.
+    Lookup,
 }
 
 #[derive(Debug)]
@@ -36,9 +38,13 @@ pub fn spawn(job: Job, ty_name: String, ty: TaskType, task: Value, trace_id: Str
     let span = tracing::info_span!("run", uuid = %taskw::s(&task, "uuid"), ty = %ty_name, ?job, trace_id = %trace_id, peer = %ty.app);
     std::thread::spawn(move || {
         let _g = span.enter();
-        // A follow starts from the stored state; an act was marked running just before.
-        let prev_state = if job == Job::Act { None } else { State::parse(taskw::s(&task, uda::STATE)) };
-        let argv = if job == Job::Act { &ty.action } else { &ty.follow };
+        // A follow starts from the stored state; an act or lookup was marked running just before.
+        let prev_state = if job == Job::Follow { State::parse(taskw::s(&task, uda::STATE)) } else { None };
+        let argv = match job {
+            Job::Act => &ty.action,
+            Job::Follow => &ty.follow,
+            Job::Lookup => &ty.lookup,
+        };
         let outcome = execute(argv, &ty_name, &ty, &task, &trace_id);
         let f = Finished { uuid: taskw::s(&task, "uuid").to_string(), ty: ty_name, job, trace_id, prev_state, outcome };
         if tx.send(Event::Finished(f)).is_err() {

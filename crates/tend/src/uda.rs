@@ -3,7 +3,7 @@
 //! | UDA | Holds |
 //! |---|---|
 //! | `tend_type` | registry type name (`film`, `unlisted.scan`) |
-//! | `tend_stage` | `inbox` (jotted, untriaged), `list` (wanted some day), `task` (acted on) |
+//! | `tend_stage` | `inbox` (jotted, untriaged), `list` (wanted some day), `task` (acted on), `logged` (watched or read ad hoc: only looked up) |
 //! | `tend_state` | the action's last [`State`]; empty until the dispatcher first runs it |
 //! | `tend_status` | the action's last one-line summary (`grabbed 43%`) |
 //! | `tend_ref` | the external id the action resolved (`radarr:42`, `doi:10.1145/…`) |
@@ -110,6 +110,9 @@ pub enum Stage {
     List,
     /// Promoted: the type's action runs, and the task is planned like any other.
     Task,
+    /// Logged ad hoc in forgelink: watched or read without being listed first. The type's
+    /// `lookup` fills its fields, and its action never runs (nothing is requested or fetched).
+    Logged,
 }
 
 impl Stage {
@@ -118,6 +121,7 @@ impl Stage {
             Stage::Inbox => "inbox",
             Stage::List => "list",
             Stage::Task => "task",
+            Stage::Logged => "logged",
         }
     }
 
@@ -126,6 +130,7 @@ impl Stage {
             "inbox" => Some(Stage::Inbox),
             "list" => Some(Stage::List),
             "task" => Some(Stage::Task),
+            "logged" => Some(Stage::Logged),
             _ => None,
         }
     }
