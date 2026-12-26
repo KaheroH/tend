@@ -10,6 +10,11 @@
 //! | `tend_key` | dedupe key for follow-ups and scheduled runs |
 //! | `tend_trace` | trace ID of the user action that last changed the task |
 //! | `tend_file` | a file the action produced (a paper's PDF) |
+//! | `tend_from`, `tend_to` | on a chunk of a media entry: the pages or episodes it covers |
+//!
+//! Media entries also carry metadata the actions store, and what you log on them: see
+//! [`MEDIA`]. Their names are plain (`year`, `runtime`), like the reading fields
+//! (`author`, `pages_total`, `page`) forgelink already had.
 
 use std::fmt;
 
@@ -21,6 +26,29 @@ pub const REF: &str = "tend_ref";
 pub const KEY: &str = "tend_key";
 pub const TRACE: &str = "tend_trace";
 pub const FILE: &str = "tend_file";
+pub const FROM: &str = "tend_from";
+pub const TO: &str = "tend_to";
+
+pub const AUTHOR: &str = "author";
+pub const PAGES_TOTAL: &str = "pages_total";
+pub const PAGE: &str = "page";
+/// The year it came out. Not `year`: Taskwarrior reads `year:1995` as description text rather
+/// than an attribute, so `task modify` would rename the task.
+pub const RELEASED: &str = "released";
+/// Minutes: a film's length, or a series' episode length.
+pub const RUNTIME: &str = "runtime";
+pub const DIRECTOR: &str = "director";
+/// Comma-separated, as the source lists them.
+pub const GENRES: &str = "genres";
+pub const OVERVIEW: &str = "overview";
+pub const EPISODES_TOTAL: &str = "episodes_total";
+pub const EPISODE: &str = "episode";
+pub const ARTIST: &str = "artist";
+pub const TRACKS: &str = "tracks";
+pub const VENUE: &str = "venue";
+pub const DOI: &str = "doi";
+/// Comma-separated feelings logged on finishing a chunk or an entry, from forgelink's list.
+pub const FEELINGS: &str = "feelings";
 
 /// Every tend UDA as (name, Taskwarrior type, label).
 pub const ALL: &[(&str, &str, &str)] = &[
@@ -32,12 +60,34 @@ pub const ALL: &[(&str, &str, &str)] = &[
     (KEY, "string", "Key"),
     (TRACE, "string", "Trace"),
     (FILE, "string", "File"),
+    (FROM, "numeric", "From"),
+    (TO, "numeric", "To"),
+];
+
+/// Media metadata and logging UDAs as (name, Taskwarrior type, label).
+pub const MEDIA: &[(&str, &str, &str)] = &[
+    (AUTHOR, "string", "Author"),
+    (PAGES_TOTAL, "numeric", "Pages"),
+    (PAGE, "numeric", "Page"),
+    (RELEASED, "numeric", "Released"),
+    (RUNTIME, "numeric", "Runtime"),
+    (DIRECTOR, "string", "Director"),
+    (GENRES, "string", "Genres"),
+    (OVERVIEW, "string", "Overview"),
+    (EPISODES_TOTAL, "numeric", "Episodes"),
+    (EPISODE, "numeric", "Episode"),
+    (ARTIST, "string", "Artist"),
+    (TRACKS, "numeric", "Tracks"),
+    (VENUE, "string", "Venue"),
+    (DOI, "string", "DOI"),
+    (FEELINGS, "string", "Feelings"),
 ];
 
 /// `rc.uda.<name>.type=…` and `.label=…` for every tend UDA, to pass before a `task` command
 /// so it works on a host whose taskrc doesn't define them yet.
 pub fn rc_overrides() -> Vec<String> {
     ALL.iter()
+        .chain(MEDIA)
         .flat_map(|(name, ty, label)| [format!("rc.uda.{name}.type={ty}"), format!("rc.uda.{name}.label={label}")])
         .collect()
 }
@@ -144,7 +194,8 @@ mod tests {
     #[test]
     fn overrides_cover_every_uda() {
         let rc = rc_overrides();
-        assert_eq!(rc.len(), ALL.len() * 2);
+        assert_eq!(rc.len(), (ALL.len() + MEDIA.len()) * 2);
+        assert!(rc.contains(&"rc.uda.episodes_total.type=numeric".to_string()));
         assert!(rc.contains(&"rc.uda.tend_stage.type=string".to_string()));
     }
 

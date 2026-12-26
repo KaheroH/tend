@@ -20,6 +20,12 @@
 //! follow = ["arrtui", "act", "status", "film"]
 //! follow_every = "15m"
 //!
+//! [types.book]
+//! app = "tend"
+//! area = "reading"
+//! action = ["tend", "act", "book"]
+//! split = "pages"                     # forgelink's b splits what's left into page chunks
+//!
 //! [types."unlisted.scan"]
 //! app = "unlisted"
 //! on = "schedule"                     # run when the task's scheduled time comes
@@ -137,6 +143,43 @@ pub struct TaskType {
     /// The systemd timer that schedules this type, for the directory.
     #[serde(default)]
     pub timer: Option<String>,
+    /// What an entry of this type is split into chunks by, if anything.
+    #[serde(default)]
+    pub split: Option<Split>,
+}
+
+/// The unit a media entry is read or watched in, and the UDAs that count it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Split {
+    Pages,
+    Episodes,
+}
+
+impl Split {
+    /// (progress so far, total): `page` and `pages_total`, or `episode` and `episodes_total`.
+    pub fn fields(self) -> (&'static str, &'static str) {
+        match self {
+            Split::Pages => (crate::uda::PAGE, crate::uda::PAGES_TOTAL),
+            Split::Episodes => (crate::uda::EPISODE, crate::uda::EPISODES_TOTAL),
+        }
+    }
+
+    /// `pp. 101–200` or `ep. 4–6` (a single one is `p. 7`, `ep. 4`).
+    pub fn span(self, from: u32, to: u32) -> String {
+        let (one, many) = match self {
+            Split::Pages => ("p.", "pp."),
+            Split::Episodes => ("ep.", "ep."),
+        };
+        if from == to { format!("{one} {from}") } else { format!("{many} {from}–{to}") }
+    }
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            Split::Pages => "pages",
+            Split::Episodes => "episodes",
+        }
+    }
 }
 
 impl TaskType {
@@ -261,6 +304,12 @@ action = ["arrtui", "act", "request", "film"]
 follow = ["arrtui", "act", "status", "film"]
 follow_every = "10m"
 
+[types.series]
+app = "arrtui"
+area = "watching"
+action = ["arrtui", "act", "request", "series"]
+split = "episodes"
+
 [types."unlisted.scan"]
 app = "unlisted"
 on = "schedule"
@@ -283,7 +332,12 @@ on = "none"
         assert_eq!(film.timeout(), Duration::from_secs(600));
         assert_eq!(r.types["unlisted.scan"].on, Trigger::Schedule);
         assert_eq!(r.types_of("unlisted").count(), 2);
-        assert_eq!(r.listable().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["film"]);
+        assert_eq!(r.listable().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["film", "series"]);
+        assert_eq!(film.split, None);
+        assert_eq!(r.types["series"].split, Some(Split::Episodes));
+        assert_eq!(Split::Episodes.fields(), ("episode", "episodes_total"));
+        assert_eq!(Split::Pages.span(101, 200), "pp. 101–200");
+        assert_eq!(Split::Pages.span(7, 7), "p. 7");
     }
 
     #[test]

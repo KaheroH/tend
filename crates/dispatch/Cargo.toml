@@ -31,3 +31,4 @@ tracing-error = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
 ureq = { version = "3", default-features = false, features = ["json", "gzip", "rustls-no-provider", "rustls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
+lopdf = { version = "0.48.0", default-features = false }

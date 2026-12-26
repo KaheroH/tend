@@ -28,6 +28,8 @@ tend_file    a file the action produced (the paper's PDF)
 tend_trace   the trace ID the run logged under, in every app it touched
 ```
 
+Actions also store what they found about the thing, in shared UDAs every app can read offline (`uda::MEDIA`): `author`, `pages_total`, `released` (the year), `runtime` (minutes; per episode for a series), `director`, `genres`, `overview`, `episodes_total`, `artist`, `tracks`, `venue` and `doi`. The year is `released` rather than `year` because Taskwarrior reads `year:1995` as description text, not an attribute, so `task modify` would rename the task. `page` and `episode` hold how far you've got, and `feelings` (comma-separated) what you logged on finishing it. A chunk of an entry (`pp. 101–200`) carries the span it covers in `tend_from` and `tend_to`.
+
 `ready`, `done` and `failed` are terminal. Any other state is followed: the type's `follow` command runs every `follow_every` until it reaches one. `done` also completes the task. `ready` leaves it open, because the preparation is finished and the watching, listening or reading is yours. `!` in forgelink clears the state, so the next sweep runs it again.
 
 ## Registry
@@ -52,6 +54,7 @@ follow_every = "15m"
 protocol = "json"             # json (default) or exit
 timeout = "2m"                # default 10m
 # timer = "…"                 # for on = "schedule": the timer that adds the tasks
+# split = "pages"             # pages or episodes: what forgelink's b splits what's left by
 
 [types."unlisted.attention"]
 app = "unlisted"
@@ -100,9 +103,9 @@ papers_dir = "/data/media/papers"
 
 ## Built-in actions
 
-`tend act paper` takes an arXiv ID, a DOI or a title from the description. It reads the metadata from arXiv or Crossref, renames the task to the paper's title, sets `author`, and saves an open-access PDF to `papers_dir` when one exists: arXiv's own, Unpaywall's best open-access copy when an email is set, then Crossref's PDF links (often paywalled, so they're tried last). No contact details are sent unless that email is set.
+`tend act paper` takes an arXiv ID, a DOI or a title from the description. It reads the metadata from arXiv or Crossref, renames the task to the paper's title, sets `author`, `released`, `venue`, `doi` and `pages_total` (from Crossref's page range, or by counting the downloaded PDF's pages), and saves an open-access PDF to `papers_dir` when one exists: arXiv's own, Unpaywall's best open-access copy when an email is set, then Crossref's PDF links (often paywalled, so they're tried last). No contact details are sent unless that email is set.
 
-`tend act book` looks the title up on Open Library (`Dune by Frank Herbert` narrows it to an author) and sets `author` and `pages_total`. It doesn't download anything. Readarr, the book counterpart of Radarr, is retired upstream (https://wiki.servarr.com/readarr), so books get metadata only.
+`tend act book` looks the title up on Open Library (`Dune by Frank Herbert` narrows it to an author) and sets `author`, `pages_total` and `released`. It doesn't download anything. Readarr, the book counterpart of Radarr, is retired upstream (https://wiki.servarr.com/readarr), so books get metadata only.
 
 ## jot
 

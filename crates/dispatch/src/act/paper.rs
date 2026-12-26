@@ -53,6 +53,11 @@ struct Meta {
     year: Option<i64>,
     pdf_urls: Vec<String>,
     reference: String,
+    /// The journal or proceedings (Crossref's container-title), or `arXiv cs.CL`.
+    venue: Option<String>,
+    doi: Option<String>,
+    /// From Crossref's page range (`123-145`); otherwise counted in the saved PDF.
+    pages: Option<i64>,
 }
 
 pub fn run(task: &Value, cfg: &Config) -> Outcome {
@@ -86,12 +91,33 @@ fn resolve(task: &Value, cfg: &Config) -> Result<Outcome> {
     if !matches!(id, Id::Title(_)) && !meta.title.is_empty() {
         o = o.field("description", meta.title.clone());
     }
+    if let Some(y) = meta.year {
+        o = o.field(uda::RELEASED, y.to_string());
+    }
+    if let Some(v) = meta.venue.as_ref().filter(|v| !v.is_empty()) {
+        o = o.field(uda::VENUE, v.clone());
+    }
+    if let Some(d) = &meta.doi {
+        o = o.field(uda::DOI, d.clone());
+    }
+    if let Some(p) = meta.pages {
+        o = o.field(uda::PAGES_TOTAL, p.to_string());
+    }
     let year = meta.year.map(|y| format!(" ({y})")).unwrap_or_default();
     match download(&http, &meta, &cfg.papers_dir) {
         Ok(Some(path)) => {
             o.state = State::Ready;
             o.summary = format!("{}{year}: PDF at {}", meta.title, path.display());
             o = o.field(uda::FILE, path.display().to_string());
+            if meta.pages.is_none() {
+                match pdf_pages(&path) {
+                    Ok(n) => {
+                        tracing::info!(pages = n, "no page range from the metadata: counted the PDF's pages");
+                        o = o.field(uda::PAGES_TOTAL, n.to_string());
+                    }
+                    Err(e) => tracing::warn!(error = %e, path = %path.display(), "couldn't count the PDF's pages: pages_total left unset"),
+                }
+            }
         }
         Ok(None) => {
             let unpaywall = if cfg.unpaywall_email.is_some() { "" } else { "; Unpaywall skipped (unpaywall_email unset)" };
@@ -121,7 +147,19 @@ fn arxiv(http: &Http, id: &str) -> Result<Meta> {
     }
     let authors = Regex::new(r"(?s)<name>(.*?)</name>").expect("static").captures_iter(&entry).map(|c| squash(&c[1])).collect();
     let year = tag("published").and_then(|p| p.get(..4).and_then(|y| y.parse().ok()));
-    Ok(Meta { title, authors, year, pdf_urls: vec![format!("https://arxiv.org/pdf/{id}")], reference: format!("arxiv:{id}") })
+    let category = Regex::new(r#"<arxiv:primary_category[^>]*term="([^"]+)""#).expect("static").captures(&entry).map(|c| c[1].to_string());
+    let venue = Some(category.map_or_else(|| "arXiv".to_string(), |c| format!("arXiv {c}")));
+    let doi = tag("arxiv:doi");
+    Ok(Meta {
+        title,
+        authors,
+        year,
+        pdf_urls: vec![format!("https://arxiv.org/pdf/{id}")],
+        reference: format!("arxiv:{id}"),
+        venue,
+        doi,
+        pages: None,
+    })
 }
 
 fn crossref_doi(http: &Http, doi: &str, cfg: &Config) -> Result<Meta> {
@@ -177,7 +215,23 @@ fn crossref_meta(w: &Value) -> Meta {
                 .collect()
         })
         .unwrap_or_default();
-    Meta { title, authors, year, pdf_urls, reference: String::new() }
+    let venue = w["container-title"].get(0).and_then(Value::as_str).map(squash);
+    let doi = w["DOI"].as_str().map(str::to_string);
+    let pages = w["page"].as_str().and_then(page_range);
+    Meta { title, authors, year, pdf_urls, reference: String::new(), venue, doi, pages }
+}
+
+/// `123-145` (or `123–145`) as 23 pages. A lone page or a non-numeric range gives `None`.
+fn page_range(s: &str) -> Option<i64> {
+    let (a, b) = s.split_once(['-', '–'])?;
+    let (a, b): (i64, i64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (b >= a).then_some(b - a + 1)
+}
+
+/// Pages in a saved PDF, read with lopdf.
+fn pdf_pages(path: &std::path::Path) -> Result<usize> {
+    let doc = lopdf::Document::load(path).map_err(|e| eyre!("reading {}: {e}", path.display()))?;
+    Ok(doc.get_pages().len())
 }
 
 /// Unpaywall's best open-access PDF goes first: publisher links in Crossref are often paywalled.
@@ -237,6 +291,14 @@ fn norm(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn page_ranges_count_both_ends() {
+        assert_eq!(super::page_range("123-145"), Some(23));
+        assert_eq!(super::page_range("7–7"), Some(1));
+        assert_eq!(super::page_range("e1234"), None);
+        assert_eq!(super::page_range("20-10"), None);
+    }
+
     use super::*;
 
     #[test]

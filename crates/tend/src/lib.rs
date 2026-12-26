@@ -14,7 +14,7 @@ pub mod registry;
 pub mod uda;
 
 pub use protocol::{Followup, Outcome};
-pub use registry::{App, Protocol, Registry, TaskType, Trigger};
+pub use registry::{App, Protocol, Registry, Split, TaskType, Trigger};
 pub use uda::{Stage, State};
 
 /// Environment variable that carries a trace ID into an action's process, so the keypress in

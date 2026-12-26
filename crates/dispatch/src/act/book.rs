@@ -56,6 +56,9 @@ fn lookup(task: &Value) -> Result<Outcome> {
     if let Some(p) = pages {
         o = o.field("pages_total", p.to_string());
     }
+    if let Some(y) = year {
+        o = o.field(uda::RELEASED, y.to_string());
+    }
     o.summary = format!(
         "Open Library: {found}{}{}{}; no download",
         by.map(|a| format!(" by {a}")).unwrap_or_default(),
