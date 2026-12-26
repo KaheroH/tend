@@ -4,6 +4,7 @@ description = "tend's dispatcher: runs each task type's action when its task is 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "tend"

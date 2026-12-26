@@ -4,6 +4,7 @@ description = "Shared conventions for the tend ecosystem: the app and task-type 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
 
 [dependencies]
 dirs = "6"

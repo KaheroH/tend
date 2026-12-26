@@ -121,7 +121,7 @@ impl Store {
             .filter(|t| t.get_value("tend_stage") == Some("inbox"))
             .map(|t| Note { uuid: t.get_uuid(), text: t.get_description().to_string(), entry: t.get_entry() })
             .collect();
-        notes.sort_by(|a, b| b.entry.cmp(&a.entry));
+        notes.sort_by_key(|n| std::cmp::Reverse(n.entry));
         Ok(notes)
     }
 
