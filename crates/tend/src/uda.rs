@@ -53,6 +53,14 @@ pub const ARTIST: &str = "artist";
 pub const TRACKS: &str = "tracks";
 pub const VENUE: &str = "venue";
 pub const DOI: &str = "doi";
+/// A game's developer or developers, comma-separated.
+pub const DEVELOPER: &str = "developer";
+/// Comma-separated platforms a game came out on, as the source names them.
+pub const PLATFORMS: &str = "platforms";
+/// Minutes played so far: a game's progress, the sum of its finished sessions.
+pub const PLAYED: &str = "played";
+/// Minutes a game takes to finish (IGDB's time to beat, or set by hand): its progress total.
+pub const LENGTH: &str = "length";
 /// Comma-separated feelings logged on finishing a chunk or an entry, from forgelink's list.
 pub const FEELINGS: &str = "feelings";
 
@@ -89,6 +97,10 @@ pub const MEDIA: &[(&str, &str, &str)] = &[
     (TRACKS, "numeric", "Tracks"),
     (VENUE, "string", "Venue"),
     (DOI, "string", "DOI"),
+    (DEVELOPER, "string", "Developer"),
+    (PLATFORMS, "string", "Platforms"),
+    (PLAYED, "numeric", "Played"),
+    (LENGTH, "numeric", "Length"),
     (FEELINGS, "string", "Feelings"),
 ];
 

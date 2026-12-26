@@ -24,7 +24,8 @@ const USAGE: &str = "usage:
   tend schedule <type> [--at WHEN]  what a timer runs: add a task for <type>'s next run
                                     (WHEN in Taskwarrior syntax, default now)
   tend registry                     the apps and task types the registry declares
-  tend act paper|book               the built-in actions (task JSON on stdin, outcome on stdout)";
+  tend act paper|book|game          the built-in actions (task JSON on stdin, outcome on stdout)
+  tend act game lookup              a game's details only: no library check";
 
 enum Cmd {
     Dispatch { once: bool, flow: bool },
@@ -54,7 +55,12 @@ fn parse_cli() -> std::result::Result<Cmd, String> {
         Some("registry") => Cmd::Registry,
         Some("act") => match args.get(1).map(String::as_str) {
             Some(k @ ("paper" | "book")) => Cmd::Act(k.into()),
-            _ => return Err(format!("act needs paper or book\n{USAGE}")),
+            Some("game") => match args.get(2).map(String::as_str) {
+                None => Cmd::Act("game".into()),
+                Some("lookup") => Cmd::Act("game-lookup".into()),
+                Some(other) => return Err(format!("act game takes only `lookup`, not {other:?}\n{USAGE}")),
+            },
+            _ => return Err(format!("act needs paper, book or game\n{USAGE}")),
         },
         _ => return Err(USAGE.into()),
     })
@@ -115,6 +121,8 @@ fn act_cmd(kind: &str) -> Result<()> {
     let cfg = config::Config::load()?;
     let outcome = match kind {
         "paper" => act::paper::run(&task, &cfg),
+        "game" => act::game::run(&task, cfg.igdb_file.as_deref(), false),
+        "game-lookup" => act::game::run(&task, cfg.igdb_file.as_deref(), true),
         _ => act::book::run(&task),
     };
     tracing::info!(state = %outcome.state, summary = %outcome.summary, fields = outcome.fields.len(), "outcome");
@@ -186,7 +194,9 @@ fn print_registry(r: &Registry) {
         for (tn, t) in r.types_of(name) {
             let area = t.area.as_deref().map(|a| format!(" area={a}")).unwrap_or_default();
             let timer = t.timer.as_deref().map(|a| format!(" timer={a}")).unwrap_or_default();
-            println!("    type   {tn:<20} on={:?}{area}{timer}  {}", t.on, t.description);
+            let split = t.split.map(|s| format!(" split={}", s.as_str())).unwrap_or_default();
+            let local = if t.local { " (types.toml)" } else { "" };
+            println!("    type   {tn:<20} on={:?}{area}{split}{timer}  {}{local}", t.on, t.description);
         }
     }
 }

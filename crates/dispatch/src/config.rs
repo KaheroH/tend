@@ -6,6 +6,7 @@
 //! sync = "auto"                      # after writes: "auto" (if this replica syncs), "on", "off"
 //! papers_dir = "/data/media/papers"  # where `tend act paper` saves PDFs
 //! # unpaywall_email = "…"            # Unpaywall requires one; unset skips it
+//! # igdb_file = "/run/secrets/tend-igdb"  # {"client_id", "client_secret"}; unset or missing: Wikidata only
 //! ```
 
 use std::path::PathBuf;
@@ -29,11 +30,14 @@ pub struct Config {
     pub sync: Sync,
     pub papers_dir: PathBuf,
     pub unpaywall_email: Option<String>,
+    /// IGDB credentials (a Twitch app's `client_id` and `client_secret`, as JSON) for
+    /// `tend act game`. Unset, or a path that doesn't exist: games get Wikidata only.
+    pub igdb_file: Option<PathBuf>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { max_runs: 4, sync: Sync::Auto, papers_dir: "/data/media/papers".into(), unpaywall_email: None }
+        Self { max_runs: 4, sync: Sync::Auto, papers_dir: "/data/media/papers".into(), unpaywall_email: None, igdb_file: None }
     }
 }
 
@@ -55,7 +59,7 @@ impl Config {
             }
             Err(e) => return Err(e).wrap_err_with(|| format!("reading {}", path.display())),
         };
-        tracing::info!(max_runs = cfg.max_runs, sync = ?cfg.sync, papers_dir = %cfg.papers_dir.display(), unpaywall = cfg.unpaywall_email.is_some(), "config loaded");
+        tracing::info!(max_runs = cfg.max_runs, sync = ?cfg.sync, papers_dir = %cfg.papers_dir.display(), unpaywall = cfg.unpaywall_email.is_some(), igdb = ?cfg.igdb_file, "config loaded");
         Ok(cfg)
     }
 }

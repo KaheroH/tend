@@ -58,12 +58,25 @@ lookup = ["arrtui", "act", "lookup", "film"]   # fields only, for entries logged
 protocol = "json"             # json (default) or exit
 timeout = "2m"                # default 10m
 # timer = "…"                 # for on = "schedule": the timer that adds the tasks
-# split = "pages"             # pages or episodes: what forgelink's b splits what's left by
+# split = "pages"             # pages, episodes or time: what forgelink's b splits what's left by
 
 [types."unlisted.attention"]
 app = "unlisted"
 on = "none"                   # only names tasks an app raises for you
 ```
+
+### Local list types
+
+List types made in forgelink's list form (`y`, then "new list type…") go in `types.toml` beside the registry (or `$TEND_TYPES`). They only list: each joins as `on = "none"` under the `tend` app, with no commands, and a name the registry already has is refused rather than overridden.
+
+```toml
+[types.boardgame]
+description = "a board game to play"
+area = "playing"
+split = "time"
+```
+
+forgelink rewrites the file whole, through a symlink to its target, and refuses a target in the Nix store. On the personal hosts `~/.config/tend/types.toml` links to `modules/tend/types.toml` in the NixOS config, so a new type works at once and git carries it to the other hosts.
 
 ## Actions
 
@@ -93,7 +106,8 @@ tend dispatch [--once] [--flow]   --once sweeps, waits for those runs and exits;
                                   --flow shows the data-flow view
 tend schedule <type> [--at WHEN]  WHEN in Taskwarrior syntax, default now
 tend registry
-tend act paper|book               the built-in actions
+tend act paper|book|game          the built-in actions
+tend act game lookup              a game's details only, for ad hoc logging
 ```
 
 Settings are in `~/.config/tend/config.toml` (or `$TEND_CONFIG`), every key optional:
@@ -103,6 +117,7 @@ max_runs = 4
 sync = "auto"                      # auto (if this replica syncs), on, off
 papers_dir = "/data/media/papers"
 # unpaywall_email = "…"            # Unpaywall requires one; unset skips it
+# igdb_file = "/run/secrets/tend_igdb"   # {"client_id", "client_secret"} of a Twitch app; unset or missing skips IGDB
 ```
 
 ## Built-in actions
@@ -110,6 +125,10 @@ papers_dir = "/data/media/papers"
 `tend act paper` takes an arXiv ID, a DOI or a title from the description. It reads the metadata from arXiv or Crossref, renames the task to the paper's title, sets `author`, `released`, `venue`, `doi` and `pages_total` (from Crossref's page range, or by counting the downloaded PDF's pages), and `words_total` (the words in the downloaded PDF's text, references included; a scan with no text leaves it unset), and saves an open-access PDF to `papers_dir` when one exists: arXiv's own, Unpaywall's best open-access copy when an email is set, then Crossref's PDF links (often paywalled, so they're tried last). No contact details are sent unless that email is set.
 
 `tend act book` looks the title up on Open Library (`Dune by Frank Herbert` narrows it to an author) and sets `author`, `pages_total` and `released`. It doesn't download anything. Readarr, the book counterpart of Radarr, is retired upstream (https://wiki.servarr.com/readarr), so books get metadata only.
+
+`tend act game` looks the title up on Wikidata (video games only, `Hades (2020)` narrows it to a year) and sets `released`, `developer`, `genres` and `platforms`. The release year is the preferred-rank date, else the earliest that isn't early access. With `igdb_file` set it also asks IGDB, which adds `overview` and `length` (its normal time to beat, in minutes) and fills anything Wikidata lacked. Then it checks the local libraries: Steam's `appmanifest_*.acf` files in every library folder, and Heroic's Epic, GOG and Amazon caches under `~/.config/heroic/store_cache`. Installed is `ready`, and owned-but-not-installed or not owned is `wanted`, with the store and ID in `tend_ref`. It never buys, downloads or installs anything. The summary says when a source was skipped or failed, and why. `tend act game lookup` returns only the details.
+
+Progress on a game is time (`split = "time"`): forgelink logs each session as a duration and a note (`1h30m Beat the second boss`) and adds it to `played`, in minutes.
 
 ## jot
 

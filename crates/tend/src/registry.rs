@@ -26,6 +26,12 @@
 //! action = ["tend", "act", "book"]
 //! split = "pages"                     # forgelink's b splits what's left into page chunks
 //!
+//! [types.game]
+//! app = "tend"
+//! area = "playing"
+//! action = ["tend", "act", "game"]
+//! split = "time"                      # timed sessions: progress is minutes played
+//!
 //! [types."unlisted.scan"]
 //! app = "unlisted"
 //! on = "schedule"                     # run when the task's scheduled time comes
@@ -33,6 +39,20 @@
 //! protocol = "exit"                   # exit status, not JSON
 //! timer = "tend-schedule-unlisted.scan.timer"
 //! ```
+//!
+//! List types made in forgelink go in a second file, `types.toml` beside the registry (or
+//! `$TEND_TYPES`). They have a name, an area and a progress kind, and no commands, so the
+//! dispatcher never acts on them:
+//!
+//! ```toml
+//! [types.boardgame]
+//! description = "a board game to play"
+//! area = "playing"
+//! split = "time"                      # optional: pages, episodes or time
+//! ```
+//!
+//! They join the registry as `on = "none"` types of app `tend`. A name the registry already
+//! defines is refused rather than overridden.
 
 use std::{
     collections::BTreeMap,
@@ -44,6 +64,11 @@ use serde::{Deserialize, Serialize};
 
 /// Environment variable that points at a registry file other than the default.
 pub const PATH_ENV: &str = "TEND_REGISTRY";
+/// Environment variable that points at the list types file other than `types.toml` beside the
+/// registry.
+pub const TYPES_ENV: &str = "TEND_TYPES";
+/// The app local list types belong to.
+pub const LOCAL_APP: &str = "tend";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -63,6 +88,12 @@ pub enum Error {
     UnknownApp { path: PathBuf, ty: String, app: String },
     #[error("{path}: type {ty:?}: {what}")]
     Invalid { path: PathBuf, ty: String, what: String },
+    #[error("writing {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -150,6 +181,48 @@ pub struct TaskType {
     /// What an entry of this type is split into chunks by, if anything.
     #[serde(default)]
     pub split: Option<Split>,
+    /// Defined in `types.toml` (made in forgelink) rather than the registry.
+    #[serde(skip)]
+    pub local: bool,
+}
+
+/// A list type from `types.toml`: what forgelink's window can define. No commands.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalType {
+    #[serde(default)]
+    pub description: String,
+    pub area: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<Split>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalTypes {
+    #[serde(default)]
+    pub types: BTreeMap<String, LocalType>,
+}
+
+impl LocalType {
+    fn task_type(&self) -> TaskType {
+        TaskType {
+            app: LOCAL_APP.into(),
+            description: self.description.clone(),
+            area: Some(self.area.clone()),
+            on: Trigger::None,
+            split: self.split,
+            local: true,
+            ..TaskType::default()
+        }
+    }
+}
+
+/// Lowercase letters, digits, `-` and `_`, starting with a letter: `boardgame`, `tabletop-rpg`.
+/// No dots, which namespace an app's own types (`unlisted.scan`).
+pub fn valid_name(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 /// The unit a media entry is read or watched in, and the UDAs that count it.
@@ -158,6 +231,9 @@ pub struct TaskType {
 pub enum Split {
     Pages,
     Episodes,
+    /// Minutes played: a span `from..=to` covers `to - from + 1` minutes, so sessions, chunks
+    /// and the Diary count time the way they count pages.
+    Time,
 }
 
 impl Split {
@@ -166,14 +242,17 @@ impl Split {
         match self {
             Split::Pages => (crate::uda::PAGE, crate::uda::PAGES_TOTAL),
             Split::Episodes => (crate::uda::EPISODE, crate::uda::EPISODES_TOTAL),
+            Split::Time => (crate::uda::PLAYED, crate::uda::LENGTH),
         }
     }
 
-    /// `pp. 101–200` or `ep. 4–6` (a single one is `p. 7`, `ep. 4`).
+    /// `pp. 101–200` or `ep. 4–6` (a single one is `p. 7`, `ep. 4`); for time, the minutes the
+    /// span covers (`1h30m`).
     pub fn span(self, from: u32, to: u32) -> String {
         let (one, many) = match self {
             Split::Pages => ("p.", "pp."),
             Split::Episodes => ("ep.", "ep."),
+            Split::Time => return minutes(to.saturating_sub(from) + 1),
         };
         if from == to { format!("{one} {from}") } else { format!("{many} {from}–{to}") }
     }
@@ -182,6 +261,7 @@ impl Split {
         match self {
             Split::Pages => "pages",
             Split::Episodes => "episodes",
+            Split::Time => "minutes",
         }
     }
 
@@ -190,6 +270,7 @@ impl Split {
         match self {
             Split::Pages => "Read",
             Split::Episodes => "Watch",
+            Split::Time => "Play",
         }
     }
 
@@ -198,7 +279,26 @@ impl Split {
         match self {
             Split::Pages => "page",
             Split::Episodes => "episode",
+            Split::Time => "minute",
         }
+    }
+
+    /// The name `split` takes in the registry: `pages`, `episodes`, `time`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Split::Pages => "pages",
+            Split::Episodes => "episodes",
+            Split::Time => "time",
+        }
+    }
+}
+
+/// `45m`, `1h`, `1h30m`.
+pub fn minutes(m: u32) -> String {
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h{m}m"),
     }
 }
 
@@ -226,18 +326,58 @@ impl Registry {
         dirs::config_dir().unwrap_or_else(|| PathBuf::from("~/.config")).join("tend").join("registry.toml")
     }
 
+    /// `$TEND_TYPES`, else `types.toml` beside the registry.
+    pub fn types_path() -> PathBuf {
+        if let Some(p) = std::env::var_os(TYPES_ENV) {
+            return PathBuf::from(p);
+        }
+        Self::path().with_file_name("types.toml")
+    }
+
     pub fn load() -> Result<Self, Error> {
         Self::load_from(&Self::path())
     }
 
-    #[tracing::instrument(level = "info", fields(apps = tracing::field::Empty, types = tracing::field::Empty, peer = "registry_file"), err(Display))]
+    /// The registry at `path`, with the list types from [`Self::types_path`] merged in.
+    #[tracing::instrument(level = "info", fields(apps = tracing::field::Empty, types = tracing::field::Empty, local = tracing::field::Empty, peer = "registry_file"), err(Display))]
     pub fn load_from(path: &Path) -> Result<Self, Error> {
         let text = std::fs::read_to_string(path).map_err(|source| Error::Read { path: path.into(), source })?;
-        let reg = Self::parse(&text, path)?;
+        let mut reg = Self::parse(&text, path)?;
+        let types_path = Self::types_path();
+        let local = read_local(&types_path)?;
+        let n = local.types.len();
+        reg.merge_local(&local, &types_path)?;
         let span = tracing::Span::current();
         span.record("apps", reg.apps.len());
         span.record("types", reg.types.len());
+        span.record("local", n);
         Ok(reg)
+    }
+
+    /// Add `local`'s types as `on = "none"` types of [`LOCAL_APP`]. A name the registry already
+    /// has, or one that isn't [`valid_name`], is an error: nothing is overridden silently.
+    pub fn merge_local(&mut self, local: &LocalTypes, path: &Path) -> Result<(), Error> {
+        for (name, lt) in &local.types {
+            let bad = |what: &str| Error::Invalid { path: path.into(), ty: name.clone(), what: what.into() };
+            if !valid_name(name) {
+                return Err(bad("a list type's name is lowercase letters, digits, - and _, starting with a letter"));
+            }
+            if !valid_name(&lt.area) {
+                return Err(bad("an area is lowercase letters, digits, - and _, starting with a letter"));
+            }
+            if self.types.contains_key(name) {
+                return Err(bad("the registry defines it already: rename one of them"));
+            }
+            self.types.insert(name.clone(), lt.task_type());
+        }
+        if !local.types.is_empty() && !self.apps.contains_key(LOCAL_APP) {
+            tracing::info!("no tend app in the registry: adding one, so the local list types have an owner in the directory");
+            self.apps.insert(LOCAL_APP.into(), App { description: "list types made in forgelink".into(), ..App::default() });
+        }
+        if !local.types.is_empty() {
+            tracing::info!(path = %path.display(), types = local.types.len(), "merged list types from types.toml: on = none under app tend, so they're listed and never acted on");
+        }
+        Ok(())
     }
 
     pub fn parse(text: &str, path: &Path) -> Result<Self, Error> {
@@ -286,6 +426,56 @@ impl Registry {
     pub fn listable(&self) -> impl Iterator<Item = (&String, &TaskType)> {
         self.types.iter().filter(|(_, t)| t.is_listable())
     }
+}
+
+/// The list types in `path`; none when the file doesn't exist.
+#[tracing::instrument(level = "debug", fields(peer = "types_file"), err(Display))]
+pub fn read_local(path: &Path) -> Result<LocalTypes, Error> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).map_err(|source| Error::Parse { path: path.into(), source }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(path = %path.display(), "no types.toml: only the registry's types");
+            Ok(LocalTypes::default())
+        }
+        Err(source) => Err(Error::Read { path: path.into(), source }),
+    }
+}
+
+const LOCAL_HEADER: &str = "# List types made in forgelink (tend's types.toml). Each is listed and never acted on.\n\
+# forgelink rewrites this file whole, so comments below this header aren't kept.\n\n";
+
+/// Write `types` to `path`, following a symlink to the file it points at (home-manager links
+/// this one out of the Nix store, into the nixos repo), through a temporary file and a rename.
+/// A target in the Nix store is refused: it's read-only, and a rebuild would put it back.
+#[tracing::instrument(level = "info", skip(types), fields(types = types.types.len(), peer = "types_file"), err(Display))]
+pub fn write_local(path: &Path, types: &LocalTypes) -> Result<PathBuf, Error> {
+    let target = resolve(path);
+    let werr = |source| Error::Write { path: target.clone(), source };
+    if target.starts_with("/nix/store") {
+        return Err(werr(std::io::Error::new(
+            std::io::ErrorKind::ReadOnlyFilesystem,
+            "it's in the Nix store: link it out of the store (mkOutOfStoreSymlink) to edit it here",
+        )));
+    }
+    let body = toml::to_string_pretty(types).map_err(|e| werr(std::io::Error::other(e)))?;
+    let tmp = target.with_extension("toml.tmp");
+    std::fs::write(&tmp, format!("{LOCAL_HEADER}{body}")).map_err(werr)?;
+    std::fs::rename(&tmp, &target).map_err(werr)?;
+    tracing::info!(path = %path.display(), target = %target.display(), "types.toml written through its link, via a temporary file and a rename");
+    Ok(target)
+}
+
+/// The file `path` names: through its links, including a link whose target doesn't exist yet
+/// (a new types.toml), which `canonicalize` refuses.
+fn resolve(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    for _ in 0..16 {
+        match std::fs::read_link(&p) {
+            Ok(next) => p = if next.is_absolute() { next } else { p.parent().unwrap_or(Path::new("/")).join(next) },
+            Err(_) => break,
+        }
+    }
+    p
 }
 
 /// `30s`, `15m`, `2h`, `1d`; a bare number is seconds.
@@ -372,6 +562,47 @@ on = "none"
         assert!(matches!(Registry::parse(bad_dur, Path::new("t")), Err(Error::Invalid { .. })));
         let typo = "[apps.a]\nlanuch = [\"a\"]\n";
         assert!(matches!(Registry::parse(typo, Path::new("t")), Err(Error::Parse { .. })));
+    }
+
+    #[test]
+    fn local_types_join_as_listed_types_and_never_override() {
+        let mut r = Registry::parse(EXAMPLE, Path::new("t.toml")).unwrap();
+        let local: LocalTypes = toml::from_str("[types.boardgame]\ndescription = \"a board game\"\narea = \"playing\"\nsplit = \"time\"\n").unwrap();
+        r.merge_local(&local, Path::new("types.toml")).unwrap();
+        let b = &r.types["boardgame"];
+        assert!(b.local && b.is_listable());
+        assert_eq!((b.on, b.app.as_str(), b.split), (Trigger::None, LOCAL_APP, Some(Split::Time)));
+        assert!(r.apps.contains_key(LOCAL_APP), "an owner is added for the directory");
+        let clash: LocalTypes = toml::from_str("[types.film]\narea = \"watching\"\n").unwrap();
+        assert!(matches!(r.merge_local(&clash, Path::new("t")), Err(Error::Invalid { .. })));
+        let dotted: LocalTypes = toml::from_str("[types.\"a.b\"]\narea = \"x\"\n").unwrap();
+        assert!(matches!(r.merge_local(&dotted, Path::new("t")), Err(Error::Invalid { .. })));
+        assert!(toml::from_str::<LocalTypes>("[types.x]\narea = \"x\"\naction = [\"rm\"]\n").is_err(), "no commands");
+    }
+
+    #[test]
+    fn local_types_round_trip_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("tend-types-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.toml");
+        let link = dir.join("types.toml");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut t = LocalTypes::default();
+        t.types.insert("boardgame".into(), LocalType { description: "a board game".into(), area: "playing".into(), split: Some(Split::Time) });
+        assert_eq!(write_local(&link, &t).unwrap(), real, "a link to a file not made yet still writes the target");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is kept");
+        assert_eq!(read_local(&link).unwrap(), t);
+        assert_eq!(read_local(&dir.join("missing.toml")).unwrap(), LocalTypes::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn time_spans_count_minutes() {
+        assert_eq!(Split::Time.span(1, 90), "1h30m");
+        assert_eq!(Split::Time.span(91, 135), "45m");
+        assert_eq!(Split::Time.span(1, 120), "2h");
+        assert_eq!(Split::Time.fields(), ("played", "length"));
     }
 
     #[test]
