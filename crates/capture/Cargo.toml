@@ -1,6 +1,6 @@
 [package]
 name = "tend-capture"
-description = "jot: an offline, tap-driven inbox for the phone, holding its own taskchampion replica"
+description = "jot: an offline, tap-driven inbox and lists for the phone, holding its own taskchampion replica"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive"] }
 taskchampion = { version = "3.2", default-features = false, features = ["server-sync", "storage-sqlite", "bundled", "tls-webpki-roots"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 toml = "0.9"
+tend = { path = "../tend" }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-error = "0.2"

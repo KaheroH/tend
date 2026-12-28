@@ -5,6 +5,7 @@
 //! Everything is reachable by tapping (crossterm mouse events, which Termux sends for touches),
 //! so no Esc, Ctrl or arrow keys are needed; those work too when a keyboard is attached.
 
+mod lists;
 mod store;
 mod ui;
 
@@ -18,14 +19,18 @@ fn log_dir() -> PathBuf {
     dirs::state_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("tend").join("logs")
 }
 
-/// jot's components, in the direction data flows: the UI saves into the replica, and the sync
-/// worker sends the replica's changes to the sync server. Peers (the replica, the sync server,
-/// the config and theme files) land in Systems.
+/// jot's components, in the direction data flows: the UI saves notes into the replica, the lists
+/// plan each action's writes (with the registry's types) before the replica applies them, and
+/// the sync worker sends the replica's changes to the sync server. Peers (the replica, the sync
+/// server, the config, registry and theme files) land in Systems.
 fn topology() -> flowmap::Topology {
     flowmap::Topology::new("jot")
         .column("Input")
         .node("ui", "UI", &["jot::ui", "jot"])
         .node("palette", "theme", &["palette"])
+        .column("Lists")
+        .node("lists", "lists", &["jot::lists"])
+        .node("registry", "registry", &["tend"])
         .column("Store")
         .node("store", "replica", &["jot::store"])
         .node("taskchampion", "taskchampion", &["taskchampion"])

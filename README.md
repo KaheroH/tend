@@ -4,9 +4,9 @@ Have intention, pay attention. tend links the personal TUIs (forgelink, arrtui, 
 
 The workspace has three crates:
 
-- `crates/tend`: the shared library. UDA names, the registry format, and the action protocol. Every app that joins depends on it.
+- `crates/tend`: the shared library. UDA names, the registry format, the action protocol, and media fields and progress parsing. Every app that joins depends on it.
 - `crates/dispatch` (binary `tend`): the dispatcher service, `tend schedule` for timers, and the built-in paper and book actions.
-- `crates/capture` (binary `jot`): an offline inbox for the phone, holding its own taskchampion replica.
+- `crates/capture` (binary `jot`): an offline inbox and lists for the phone, holding its own taskchampion replica.
 
 ## How a task moves
 
@@ -132,7 +132,26 @@ Progress on a game is time (`split = "time"`): forgelink logs each session as a 
 
 ## jot
 
-`jot` is the inbox on the phone. It runs in Termux and needs no physical keyboard: everything is a tap (Termux sends touches as mouse events), and text comes from the on-screen keyboard. Notes go into the phone's own taskchampion replica as `tend_stage:inbox` tasks, so it works offline. It syncs with htpc's server at start, two seconds after each save, every five minutes while open, and on Sync. forgelink's Inbox shows the notes after htpc's next sync.
+`jot` is the inbox on the phone. It runs in Termux and needs no physical keyboard: everything is a tap (Termux sends touches as mouse events), and text comes from the on-screen keyboard. Notes go into the phone's own taskchampion replica as `tend_stage:inbox` tasks, so it works offline. It syncs with htpc's server at start, two seconds after each change, every five minutes while open, and on Sync. forgelink's Inbox shows the notes after htpc's next sync.
+
+Lists shows what forgelink's Lists pane does: every open entry at stage `list`, `task` or `logged`, by type, list items (`○`) before the rest (`▸`, with the action's state). Each row has its short progress (`p. 143/428`, `1995 · 170 min`, `5h/~20h`). A tap opens an entry: its type, area and stage, every field it has set, its open chunks and sessions, its overview and its notes. Tap the lower half to page down, the upper half to page up. From there:
+
+```
+Log      where you stopped (`230`, `230 45m`; for a game `1h30m Beat the second boss`),
+         then feelings, then a note: finishes the open session (and puts the next on its
+         next weekday after today), else the earliest chunk, else records a finished session
+         of its own; the entry's page, episode or played moves up, never down
+Finish   feelings, then a closing note: done, and its open chunks and sessions deleted
+Promote  list or logged → task, with a new tend_trace; acts on the second tap
+Retry    clears tend_state and tend_status, for the dispatcher to run it again
+Edit     the title and the area's fields; an empty field is removed
+```
+
+These write what forgelink's `d`, `+`, `!` and `Y` write, so the Diary, Stats and the dispatcher read them the same way after htpc syncs. The dispatcher only acts once htpc's replica has the change.
+
+The phone has no NixOS config, so jot reads `~/.config/tend/registry.toml` and `types.toml` (or `$TEND_REGISTRY`, `$TEND_TYPES`) only if you copy them over from a personal host. Without them, an entry's area comes from its project (`life.<area>.…`) and its unit from the area: pages for reading, time for playing, episodes for watching when it has `episodes_total`. Lists then says so on its first line, and Promote can't say whether the type's action runs.
+
+With a keyboard, n/e (or the arrows) move, i or Enter opens, h or Esc goes back, Space ticks a feeling, and Ctrl-l switches between Inbox and Lists.
 
 Build it in Termux:
 
@@ -148,9 +167,10 @@ server_url = "http://<sync-host>:10222"          # the taskchampion-sync-server
 client_id = "…"                                  # the same client ID as the other replicas
 encryption_secret_file = "~/.config/tend/jot-secret"
 # data_dir = "~/.local/share/jot"
+# feelings = ["moved", "tense"]                  # offered on finishing; default forgelink's 12
 ```
 
-The secret file holds the Taskwarrior sync encryption secret (from `secrets/taskwarrior.json` in the NixOS config). Make it mode 600. Until the config exists, notes stay on the phone and the title bar says what's missing.
+The secret file holds the Taskwarrior sync encryption secret (from `secrets/taskwarrior.json` in the NixOS config). Make it mode 600. Until the config exists, changes stay on the phone and the status line says what's missing.
 
 ## Logs
 
