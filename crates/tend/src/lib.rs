@@ -9,7 +9,10 @@
 //! - [`protocol`]: how the dispatcher runs an action: the task's JSON on stdin, the trace ID in
 //!   [`TRACE_ENV`], and one [`protocol::Outcome`] JSON object back on stdout.
 //! - [`media`]: the fields a media entry carries and how progress on it is typed.
+//! - [`lifecycle`]: a media entry's phase (listed, in progress, paused, finished, dropped) and
+//!   the rules for moving between them.
 
+pub mod lifecycle;
 pub mod media;
 pub mod protocol;
 pub mod registry;

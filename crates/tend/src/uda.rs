@@ -3,7 +3,7 @@
 //! | UDA | Holds |
 //! |---|---|
 //! | `tend_type` | registry type name (`film`, `unlisted.scan`) |
-//! | `tend_stage` | `inbox` (jotted, untriaged), `list` (wanted some day), `task` (acted on), `logged` (watched or read ad hoc: only looked up) |
+//! | `tend_stage` | `inbox` (jotted, untriaged), `list` (wanted some day: looked up), `task` (in progress: acted on), `paused` (started, set aside), `logged` (watched or read ad hoc: only looked up) |
 //! | `tend_state` | the action's last [`State`]; empty until the dispatcher first runs it |
 //! | `tend_status` | the action's last one-line summary (`grabbed 43%`) |
 //! | `tend_ref` | the external id the action resolved (`radarr:42`, `doi:10.1145/…`) |
@@ -11,6 +11,9 @@
 //! | `tend_trace` | trace ID of the user action that last changed the task |
 //! | `tend_file` | a file the action produced (a paper's PDF) |
 //! | `tend_from`, `tend_to` | on a chunk of a media entry: the pages or episodes it covers |
+//! | `tend_acted` | when the dispatcher first ran the type's action, so promoting again doesn't rerun it |
+//! | `tend_outcome` | on a finished entry: `dropped` when it was given up part-way, else empty |
+//! | `tend_previous` | on an entry read or watched again: `task:<uuid>` of the earlier one |
 //!
 //! Media entries also carry metadata the actions store, and what you log on them: see
 //! [`MEDIA`]. Their names are plain (`year`, `runtime`), like the reading fields
@@ -32,6 +35,15 @@ pub const TO: &str = "tend_to";
 pub const DAYS: &str = "tend_days";
 /// On a finished session or chunk: minutes it took, when given, for measured reading speed.
 pub const MINUTES: &str = "tend_minutes";
+/// When the dispatcher first ran the type's action (a date). Promoting clears an entry's state
+/// so the action runs only while this is empty: the state is otherwise the lookup's.
+pub const ACTED: &str = "tend_acted";
+/// On a finished entry: `dropped` when it was finished before the end, else empty.
+pub const OUTCOME: &str = "tend_outcome";
+/// The `tend_outcome` of an entry given up part-way.
+pub const DROPPED: &str = "dropped";
+/// On an entry read or watched again: `task:<uuid>` of the finished entry it repeats.
+pub const PREVIOUS: &str = "tend_previous";
 
 pub const AUTHOR: &str = "author";
 pub const PAGES_TOTAL: &str = "pages_total";
@@ -78,6 +90,9 @@ pub const ALL: &[(&str, &str, &str)] = &[
     (TO, "numeric", "To"),
     (DAYS, "string", "Days"),
     (MINUTES, "numeric", "Minutes"),
+    (ACTED, "date", "Acted"),
+    (OUTCOME, "string", "Outcome"),
+    (PREVIOUS, "string", "Previous"),
 ];
 
 /// Media metadata and logging UDAs as (name, Taskwarrior type, label).
@@ -118,10 +133,14 @@ pub fn rc_overrides() -> Vec<String> {
 pub enum Stage {
     /// Jotted down (on the phone, usually) and not yet triaged.
     Inbox,
-    /// Triaged into a typed list item: something to watch, hear or read some day.
+    /// Triaged into a typed list item: something to watch, hear or read some day. The type's
+    /// `lookup` fills its fields; nothing is requested or fetched.
     List,
-    /// Promoted: the type's action runs, and the task is planned like any other.
+    /// Promoted, in progress: the type's action runs, and the task is planned like any other.
     Task,
+    /// Started and set aside: off the plan, its open chunks unscheduled, its action not rerun.
+    /// On a chunk or session it marks one held back with its paused entry.
+    Paused,
     /// Logged ad hoc in forgelink: watched or read without being listed first. The type's
     /// `lookup` fills its fields, and its action never runs (nothing is requested or fetched).
     Logged,
@@ -133,6 +152,7 @@ impl Stage {
             Stage::Inbox => "inbox",
             Stage::List => "list",
             Stage::Task => "task",
+            Stage::Paused => "paused",
             Stage::Logged => "logged",
         }
     }
@@ -142,6 +162,7 @@ impl Stage {
             "inbox" => Some(Stage::Inbox),
             "list" => Some(Stage::List),
             "task" => Some(Stage::Task),
+            "paused" => Some(Stage::Paused),
             "logged" => Some(Stage::Logged),
             _ => None,
         }

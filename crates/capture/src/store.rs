@@ -147,34 +147,50 @@ impl Store {
     /// Open list entries (stage list, task or logged, with a type) and their open chunks and
     /// sessions, as forgelink's Lists pane reads them.
     pub async fn lists(&mut self) -> Result<Vec<Entry>> {
-        let open: Vec<Task> = self.replica.pending_tasks().await?.into_iter().filter(|t| t.get_status() == Status::Pending).collect();
-        let mut entries: Vec<Entry> = open
+        // Every task, not the working set: finished entries show when Done is on, and finished
+        // sessions count as logged progress.
+        let all: Vec<Task> = self.replica.all_tasks().await?.into_values().collect();
+        let mut entries: Vec<Entry> = all
             .iter()
+            .filter(|t| matches!(t.get_status(), Status::Pending | Status::Completed))
             .filter(|t| t.get_value("tend_type").is_some_and(|v| !v.is_empty()))
-            .filter(|t| matches!(t.get_value("tend_stage"), Some("list" | "task" | "logged")))
+            .filter(|t| matches!(t.get_value("tend_stage"), Some("list" | "task" | "paused" | "logged")))
             .map(|t| Entry {
                 uuid: t.get_uuid(),
                 props: t.clone().into_task_data().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 notes: t.get_annotations().map(|a| (a.entry, a.description)).collect(),
                 children: vec![],
+                done: t.get_status() == Status::Completed,
+                finished: 0,
             })
             .collect();
         let index: HashMap<String, usize> = entries.iter().enumerate().map(|(i, e)| (format!("{TASK_URL}{}", e.uuid), i)).collect();
         let num = |t: &Task, k: &str| crate::lists::whole(t.get_value(k));
-        for t in &open {
+        for t in &all {
             let Some(&i) = t.get_value(PARENT).and_then(|p| index.get(p)) else { continue };
             let span = num(t, "tend_from").zip(num(t, "tend_to"));
             let days = t.get_value("tend_days").filter(|d| !d.is_empty()).map(str::to_string);
             if span.is_none() && days.is_none() {
                 continue;
             }
-            let tags = t.get_tags().filter(|g| g.is_user()).map(|g| format!("tag_{g}")).collect();
-            entries[i].children.push(Child { uuid: t.get_uuid(), title: t.get_description().to_string(), span, days, scheduled: t.get_scheduled(), tags });
+            match t.get_status() {
+                Status::Completed => entries[i].finished += 1,
+                Status::Pending => {
+                    let tags = t.get_tags().filter(|g| g.is_user()).map(|g| format!("tag_{g}")).collect();
+                    entries[i].children.push(Child { uuid: t.get_uuid(), title: t.get_description().to_string(), span, days, scheduled: t.get_scheduled(), tags });
+                }
+                _ => {}
+            }
         }
         for e in &mut entries {
             e.children.sort_by_key(|c| (c.span.map(|s| s.0), c.scheduled));
         }
-        tracing::debug!(entries = entries.len(), children = entries.iter().map(|e| e.children.len()).sum::<usize>(), "read the lists from the replica");
+        tracing::debug!(
+            entries = entries.len(),
+            finished_entries = entries.iter().filter(|e| e.done).count(),
+            children = entries.iter().map(|e| e.children.len()).sum::<usize>(),
+            "read the lists from the replica: open and finished entries, open children, finished ones counted"
+        );
         Ok(entries)
     }
 
@@ -289,9 +305,13 @@ mod tests {
         s.apply(w).await.unwrap();
         let all = s.lists().await.unwrap();
         assert_eq!(all[0].get("tend_trace"), Some("abcd1234"));
-        let (w, _) = lists::finish_writes(&all[0], &[], None);
+        assert_eq!(all[0].finished, 1, "the finished session counts as progress");
+        let (w, _) = lists::finish_writes(&all[0], &[], None, false);
         s.apply(w).await.unwrap();
-        assert!(s.lists().await.unwrap().is_empty());
+        let all = s.lists().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].done, "a finished entry is still read, for Done and Again");
+        assert!(all[0].children.is_empty(), "its open session was deleted");
         assert_eq!(s.inbox().await.unwrap().len(), 1);
 
         // A deleted note leaves the inbox at once, without waiting for a sync to rebuild the

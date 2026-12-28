@@ -1,9 +1,10 @@
 //! The Lists view's data, and what each action on an entry writes.
 //!
-//! An entry is an open task with a `tend_type` at stage `list`, `task` or `logged`, as forgelink's
-//! Lists pane reads them. Its chunks and open sessions are open tasks whose `forgeparent` is the
-//! entry's forgelink key (`task:<uuid>`) and which carry a span (`tend_from`, `tend_to`) or
-//! weekdays (`tend_days`).
+//! An entry is a task with a `tend_type` at stage `list`, `task`, `paused` or `logged`, as
+//! forgelink's Lists pane reads them: open ones always, finished and dropped ones when Done is
+//! on. Its chunks and open sessions are open tasks whose `forgeparent` is the entry's forgelink
+//! key (`task:<uuid>`) and which carry a span (`tend_from`, `tend_to`) or weekdays (`tend_days`).
+//! Where an entry stands and how it moves on is [`tend::lifecycle`]'s.
 //!
 //! Every action is planned here as a list of [`Write`]s with the message to show, then the
 //! store applies them in one commit. The writes match forgelink's `d`, `+`, `!` and `Y`, so the
@@ -16,7 +17,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use tend::{Registry, Split, Stage, State, TaskType, media, uda};
+use tend::{Registry, Split, Stage, State, TaskType, lifecycle::{self, Group, Phase}, media, uda};
 use tracing::info;
 use uuid::Uuid;
 
@@ -34,6 +35,10 @@ pub struct Entry {
     pub notes: Vec<(DateTime<Utc>, String)>,
     /// Open chunks and sessions, earliest first.
     pub children: Vec<Child>,
+    /// Finished (completed), as opposed to open.
+    pub done: bool,
+    /// Its finished chunks and sessions: logged progress, so unmarking pauses it.
+    pub finished: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +68,17 @@ impl Entry {
     pub fn state(&self) -> Option<State> {
         self.get(uda::STATE).and_then(State::parse)
     }
+    pub fn phase(&self) -> Option<Phase> {
+        Phase::of(self.stage(), self.done, self.get(uda::OUTCOME))
+    }
+    /// Lists' group: the phase, with in progress split by whether anything was logged.
+    pub fn group(&self) -> Option<Group> {
+        self.phase().map(|p| Group::of(p, self.started()))
+    }
+    /// Whether anything was logged on it: progress, or a finished chunk or session.
+    pub fn started(&self) -> bool {
+        self.finished > 0 || [uda::PAGE, uda::EPISODE, uda::PLAYED].iter().any(|k| self.num(k).is_some_and(|n| n > 0))
+    }
     pub fn num(&self, k: &str) -> Option<u32> {
         whole(self.get(k))
     }
@@ -80,7 +96,7 @@ impl Entry {
         match (self.state(), status.is_empty()) {
             (Some(s), true) => s.to_string(),
             (Some(s), false) => format!("{s} · {status}"),
-            (None, _) if self.stage() == Some(Stage::Task) => "waiting for the dispatcher".into(),
+            (None, _) if self.stage() == Some(Stage::Task) && !self.done => "waiting for the dispatcher".into(),
             (None, _) => String::new(),
         }
     }
@@ -164,31 +180,41 @@ fn dim() -> Style {
 }
 
 /// Entries by type, as forgelink's Lists pane groups them: the registry's listable types first
-/// (empty ones too), list items before the rest, alphabetical within each.
-pub fn by_type<'a>(entries: &'a [Entry], types: &Types) -> BTreeMap<String, Vec<&'a Entry>> {
+/// (empty ones too), then within each type in progress (begun, then not begun), paused, listed
+/// (and with `done`, finished and dropped), alphabetical within each.
+pub fn by_type<'a>(entries: &'a [Entry], types: &Types, done: bool) -> BTreeMap<String, Vec<&'a Entry>> {
     let mut map: BTreeMap<String, Vec<&Entry>> = BTreeMap::new();
     for (name, _) in types.reg.listable() {
         map.entry(name.clone()).or_default();
     }
     for e in entries.iter().filter(|e| types.listable(e.ty())) {
-        map.entry(e.ty().to_string()).or_default().push(e);
+        let Some(phase) = e.phase() else { continue };
+        if phase.is_open() || done {
+            map.entry(e.ty().to_string()).or_default().push(e);
+        }
     }
     for v in map.values_mut() {
-        v.sort_by(|a, b| {
-            let rank = |e: &Entry| e.stage() != Some(Stage::List);
-            rank(a).cmp(&rank(b)).then_with(|| a.title().to_lowercase().cmp(&b.title().to_lowercase()))
-        });
+        v.sort_by(|a, b| a.group().cmp(&b.group()).then_with(|| a.title().to_lowercase().cmp(&b.title().to_lowercase())));
     }
     map
 }
 
-/// `Lists · 12 listed · 3 in progress · 1 failed`.
-pub fn summary(entries: &[Entry], types: &Types) -> String {
-    let all: Vec<&Entry> = by_type(entries, types).into_values().flatten().collect();
-    let listed = all.iter().filter(|e| e.stage() == Some(Stage::List)).count();
-    let failed = all.iter().filter(|e| e.state() == Some(State::Failed)).count();
+/// `2 in progress · 1 not begun · 12 listed`: each group present, in Lists order.
+pub fn counts(groups: impl Iterator<Item = Group>) -> String {
+    let mut n: BTreeMap<Group, usize> = BTreeMap::new();
+    for g in groups {
+        *n.entry(g).or_default() += 1;
+    }
+    let parts: Vec<String> = n.iter().map(|(p, c)| format!("{c} {}", p.label())).collect();
+    if parts.is_empty() { "empty".into() } else { parts.join(" · ") }
+}
+
+/// `Lists · 3 in progress · 12 listed · 1 failed`.
+pub fn summary(entries: &[Entry], types: &Types, done: bool) -> String {
+    let all: Vec<&Entry> = by_type(entries, types, done).into_values().flatten().collect();
+    let failed = all.iter().filter(|e| !e.done && e.state() == Some(State::Failed)).count();
     let failed = if failed > 0 { format!(" · {failed} failed") } else { String::new() };
-    format!("Lists · {listed} listed · {} in progress{failed}", all.len() - listed)
+    format!("Lists · {}{failed}", counts(all.iter().filter_map(|e| e.group())))
 }
 
 pub fn progress(e: &Entry, types: &Types) -> String {
@@ -198,12 +224,22 @@ pub fn progress(e: &Entry, types: &Types) -> String {
     }
 }
 
-pub fn listing(entries: &[Entry], types: &Types) -> Vec<Row> {
+fn phase_style(e: &Entry) -> Style {
+    match e.phase() {
+        Some(Phase::InProgress) => state_style(e.state()),
+        Some(Phase::Paused) => Style::new().fg(palette::tui::warn()),
+        Some(Phase::Finished) => Style::new().fg(palette::tui::ok()),
+        Some(Phase::Dropped) => Style::new().fg(palette::tui::error()),
+        _ => dim(),
+    }
+}
+
+pub fn listing(entries: &[Entry], types: &Types, done: bool) -> Vec<Row> {
     let mut rows = vec![];
     if let Some(err) = &types.error {
         rows.push(Row { line: Line::styled(format!("No registry ({err}): areas from projects, units inferred"), dim()), pick: None });
     }
-    let groups = by_type(entries, types);
+    let groups = by_type(entries, types, done);
     if groups.is_empty() {
         rows.push(Row { line: Line::styled("Nothing listed in this replica yet.", dim()), pick: None });
     }
@@ -211,7 +247,6 @@ pub fn listing(entries: &[Entry], types: &Types) -> Vec<Row> {
         if !rows.is_empty() {
             rows.push(Row { line: Line::default(), pick: None });
         }
-        let listed = list.iter().filter(|e| e.stage() == Some(Stage::List)).count();
         let area = match types.def(&ty) {
             Some(d) => d.area.clone().unwrap_or_default(),
             None => list.first().map(|e| types.area(e)).unwrap_or_default(),
@@ -219,17 +254,14 @@ pub fn listing(entries: &[Entry], types: &Types) -> Vec<Row> {
         rows.push(Row {
             line: Line::from(vec![
                 Span::styled(ty.clone(), Style::new().fg(palette::tui::accent())),
-                Span::styled(format!(" · {area} · {listed} listed · {} in progress", list.len() - listed), dim()),
+                Span::styled(format!(" · {area} · {}", counts(list.iter().filter_map(|e| e.group()))), dim()),
             ]),
             pick: None,
         });
         for e in list {
-            let mut spans = if e.stage() == Some(Stage::List) {
-                vec![Span::styled("○ ", dim()), Span::raw(e.title().to_string()), Span::styled(progress(e, types), dim())]
-            } else {
-                vec![Span::styled("▸ ", state_style(e.state())), Span::raw(e.title().to_string()), Span::styled(progress(e, types), dim())]
-            };
-            let badge = e.badge();
+            let mark = e.group().map_or("?", Group::mark);
+            let mut spans = vec![Span::styled(format!("{mark} "), phase_style(e)), Span::raw(e.title().to_string()), Span::styled(progress(e, types), dim())];
+            let badge = if e.done || e.stage() == Some(Stage::List) { String::new() } else { e.badge() };
             if !badge.is_empty() {
                 spans.push(Span::styled(format!("  {badge}"), state_style(e.state())));
             }
@@ -255,8 +287,8 @@ pub fn detail(e: &Entry, types: &Types) -> Vec<Line<'static>> {
     let mut out = vec![Line::styled(e.title().to_string(), Style::new().fg(palette::tui::fg_bright()).add_modifier(Modifier::BOLD))];
     let area = types.area(e);
     let split = types.split(e).map(|s| s.as_str()).unwrap_or("none");
-    let stage = e.stage().map(|s| s.to_string()).unwrap_or_default();
-    out.push(Line::styled(format!("{} · {area} · {stage} · progress in {split}", e.ty()), dim()));
+    let phase = e.group().map(Group::label).unwrap_or_default();
+    out.push(Line::styled(format!("{} · {area} · {phase} · progress in {split}", e.ty()), dim()));
     if types.def(e.ty()).is_none() {
         out.push(Line::styled("type not in this phone's registry", dim()));
     }
@@ -283,7 +315,7 @@ pub fn detail(e: &Entry, types: &Types) -> Vec<Line<'static>> {
             out.push(Line::from(vec![label(&l.to_lowercase()), Span::raw(minutes(name, v))]));
         }
     }
-    for (name, l) in [(uda::REF, "ref"), (uda::FILE, "file"), (uda::DAYS, "days"), (uda::TRACE, "trace")] {
+    for (name, l) in [(uda::REF, "ref"), (uda::FILE, "file"), (uda::DAYS, "days"), (uda::TRACE, "trace"), (uda::PREVIOUS, "previous")] {
         if let Some(v) = e.get(name) {
             out.push(Line::from(vec![label(l), Span::raw(v.to_string())]));
         }
@@ -291,8 +323,13 @@ pub fn detail(e: &Entry, types: &Types) -> Vec<Line<'static>> {
     if let Some(p) = e.get("project") {
         out.push(Line::from(vec![label("project"), Span::raw(p.to_string())]));
     }
-    if let Some(t) = e.get("entry").and_then(epoch) {
-        out.push(Line::from(vec![label("added"), Span::raw(local(t))]));
+    for (name, l) in [("entry", "added"), (uda::ACTED, "acted"), ("end", "ended")] {
+        if let Some(t) = e.get(name).and_then(epoch) {
+            out.push(Line::from(vec![label(l), Span::raw(local(t))]));
+        }
+    }
+    if e.finished > 0 {
+        out.push(Line::from(vec![label("logged"), Span::raw(format!("{} finished chunks and sessions", e.finished))]));
     }
     if !e.children.is_empty() {
         out.push(Line::default());
@@ -497,44 +534,165 @@ pub fn progress_writes(e: &Entry, split: Split, target: &Target, l: &Logged, now
 }
 
 /// forgelink's `d` on an entry: feelings and the note on it, done, and its open chunks and
-/// sessions deleted, since they plan time that's over.
-pub fn finish_writes(e: &Entry, feelings: &[String], note: Option<String>) -> (Vec<Write>, String) {
+/// sessions deleted, since they plan time that's over. `dropped` marks it given up part-way
+/// (`tend_outcome:dropped`), which the Diary and Stats count apart.
+pub fn finish_writes(e: &Entry, feelings: &[String], note: Option<String>, dropped: bool) -> (Vec<Write>, String) {
     let mut w = vec![];
+    let mut props = vec![];
     if !feelings.is_empty() {
-        w.push(Write::Set { uuid: e.uuid, props: vec![(uda::FEELINGS.to_string(), Some(feelings.join(",")))] });
+        props.push((uda::FEELINGS.to_string(), Some(feelings.join(","))));
+    }
+    if dropped {
+        props.push((uda::OUTCOME.to_string(), Some(uda::DROPPED.to_string())));
+    }
+    if !props.is_empty() {
+        w.push(Write::Set { uuid: e.uuid, props });
     }
     if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
         w.push(Write::Annotate { uuid: e.uuid, text: n });
     }
     w.push(Write::Done(e.uuid));
     w.extend(e.children.iter().map(|c| Write::Delete(c.uuid)));
-    info!(entry = %e.uuid, feelings = feelings.len(), leftover = e.children.len(), "finishing an entry, deleting its open chunks and sessions");
+    info!(entry = %e.uuid, feelings = feelings.len(), dropped, leftover = e.children.len(), "finishing an entry, deleting its open chunks and sessions");
+    let verb = if dropped { "Dropped" } else { "Finished" };
     let msg = match feelings.is_empty() {
-        true => format!("Finished {}", e.title()),
-        false => format!("Finished {} – {}", e.title(), feelings.join(", ")),
+        true => format!("{verb} {}", e.title()),
+        false => format!("{verb} {} – {}", e.title(), feelings.join(", ")),
     };
     (w, msg)
 }
 
-/// forgelink's `+`: a list or logged entry becomes a task, with the trace this tap runs under,
-/// so the dispatcher's run continues it. A logged entry's lookup state is cleared so the
-/// action runs.
+/// Whether finishing `e` now drops it, by its progress (the Finish flow can flip it).
+pub fn drops(e: &Entry, types: &Types) -> bool {
+    if !matches!(e.phase(), Some(Phase::InProgress | Phase::Paused)) {
+        return false;
+    }
+    let split = types.split(e);
+    let (done, total) = split.map_or((0, None), |s| done_total(e, s));
+    lifecycle::drops(split, done, total)
+}
+
+/// forgelink's `+`: a list or logged entry goes in progress, with the trace this tap runs under,
+/// so the dispatcher's run continues it. Until the action has run once (`tend_acted`), the
+/// state is the lookup's and is cleared, so the action runs.
 pub fn promote_writes(e: &Entry, acts: Option<bool>, trace: &str) -> Result<(Vec<Write>, String), String> {
-    let logged = e.stage() == Some(Stage::Logged);
-    if e.stage() != Some(Stage::List) && !logged {
+    if e.done || !matches!(e.stage(), Some(Stage::List | Stage::Logged)) {
         return Err(format!("{} isn't a list item: only those promote", e.title()));
     }
+    let acted = e.get(uda::ACTED).is_some();
+    let clears = lifecycle::promote_clears(acted);
     let mut props = vec![(uda::STAGE.to_string(), Some("task".to_string())), (uda::TRACE.to_string(), Some(trace.to_string()))];
-    if logged {
+    if clears {
         props.extend([(uda::STATE.to_string(), None), (uda::STATUS.to_string(), None)]);
     }
-    info!(entry = %e.uuid, ty = e.ty(), ?acts, logged, trace, "promoted: the dispatcher on htpc acts on it after the next sync if its type runs on promote");
+    info!(entry = %e.uuid, ty = e.ty(), ?acts, acted, clears, trace, "promoted: in progress; the state is cleared only while the action has never run, so the dispatcher runs it once");
     let msg = match acts {
+        _ if acted => format!("{} is in progress again", e.title()),
         Some(true) => format!("Promoted {} – the dispatcher acts on it after htpc syncs", e.title()),
         Some(false) => format!("Promoted {}", e.title()),
         None => format!("Promoted {} (no registry here to say whether anything runs)", e.title()),
     };
     Ok((vec![Write::Set { uuid: e.uuid, props }], msg))
+}
+
+/// Pause an entry in progress: off the plan, its open chunks and sessions held back with it
+/// (`tend_stage:paused`, `scheduled` cleared on the entry and each of them).
+pub fn pause_writes(e: &Entry) -> Result<(Vec<Write>, String), String> {
+    if e.phase() != Some(Phase::InProgress) {
+        return Err(format!("{} isn't in progress", e.title()));
+    }
+    let mut w = vec![Write::Set { uuid: e.uuid, props: vec![(uda::STAGE.to_string(), Some(Stage::Paused.to_string())), ("scheduled".to_string(), None)] }];
+    w.extend(e.children.iter().map(|c| Write::Set { uuid: c.uuid, props: vec![(uda::STAGE.to_string(), Some(Stage::Paused.to_string())), ("scheduled".to_string(), None)] }));
+    info!(entry = %e.uuid, children = e.children.len(), "paused: its open chunks and sessions are unscheduled and held back with it");
+    let held = match e.children.len() {
+        0 => String::new(),
+        n => format!(" – {n} open chunks and sessions held"),
+    };
+    Ok((w, format!("Paused {}{held}", e.title())))
+}
+
+/// Resume a paused entry: in progress again, and its held chunks and sessions back on the plan
+/// from today, each session on its next weekday and the chunks in order on theirs.
+pub fn resume_writes(e: &Entry, now: DateTime<Local>) -> Result<(Vec<Write>, String), String> {
+    if e.phase() != Some(Phase::Paused) {
+        return Err(format!("{} isn't paused", e.title()));
+    }
+    let today = now.date_naive();
+    let mut w = vec![Write::Set { uuid: e.uuid, props: vec![(uda::STAGE.to_string(), Some(Stage::Task.to_string()))] }];
+    let mut chunks: Vec<&Child> = e.children.iter().filter(|c| c.span.is_some()).collect();
+    chunks.sort_by_key(|c| c.span.map(|s| s.0));
+    let chunk_days = media::days_from_text(chunks.iter().find_map(|c| c.days.as_deref()).unwrap_or("daily"));
+    // Chunks in span order take the days in order, whatever order they were read in.
+    let by_chunk: BTreeMap<Uuid, chrono::NaiveDate> = chunks.iter().map(|c| c.uuid).zip(media::chunk_days(today, chunks.len(), &chunk_days)).collect();
+    let mut first = None;
+    for c in &e.children {
+        let day = match by_chunk.get(&c.uuid) {
+            Some(d) => *d,
+            None => media::chunk_days(today, 1, &media::days_from_text(c.days.as_deref().unwrap_or("daily")))[0],
+        };
+        first = first.min(Some(day)).or(Some(day));
+        w.push(Write::Set { uuid: c.uuid, props: vec![(uda::STAGE.to_string(), None), ("scheduled".to_string(), Some(day_epoch(day)))] });
+    }
+    info!(entry = %e.uuid, chunks = chunks.len(), children = e.children.len(), first = ?first, "resumed: held chunks rescheduled from today on their weekdays");
+    let next = first.map(|d| format!(" – next on {}", d.format("%a %d"))).unwrap_or_default();
+    Ok((w, format!("Resumed {}{next}", e.title())))
+}
+
+/// Unmark in progress: back to the list when nothing was logged on it (its unstarted chunks
+/// deleted), else paused, since it was started. The action's state stays; `tend_acted` is set
+/// when there's a state, so promoting again doesn't rerun it.
+pub fn unmark_writes(e: &Entry) -> Result<(Vec<Write>, String), String> {
+    if e.phase() != Some(Phase::InProgress) {
+        return Err(format!("{} isn't in progress", e.title()));
+    }
+    let to = lifecycle::unmark_to(e.started());
+    if to == Stage::Paused {
+        info!(entry = %e.uuid, finished = e.finished, "unmark: progress was logged on it, so it's paused rather than listed");
+        let (w, msg) = pause_writes(e)?;
+        return Ok((w, format!("{msg} (it was started, so paused rather than listed)")));
+    }
+    let mut props = vec![(uda::STAGE.to_string(), Some(Stage::List.to_string()))];
+    if e.state().is_some() && e.get(uda::ACTED).is_none() {
+        props.push((uda::ACTED.to_string(), Some(Utc::now().timestamp().to_string())));
+    }
+    let mut w = vec![Write::Set { uuid: e.uuid, props }];
+    w.extend(e.children.iter().map(|c| Write::Delete(c.uuid)));
+    info!(entry = %e.uuid, deleted = e.children.len(), "unmark: nothing logged, so back to the list; unstarted chunks deleted");
+    Ok((w, format!("{} is back on the list", e.title())))
+}
+
+/// Read or watch a finished entry again: a new entry in progress with the work's fields (not
+/// the last time's progress or feelings), linked back by `tend_previous`. The old one stays
+/// finished, so the Diary keeps it. Its action runs again (to request or fetch it anew).
+pub fn again_writes(e: &Entry, trace: &str) -> Result<(Vec<Write>, String), String> {
+    if !e.done {
+        return Err(format!("{} isn't finished", e.title()));
+    }
+    let uuid = Uuid::new_v4();
+    let mut props: Vec<(String, String)> = e
+        .props
+        .iter()
+        .filter(|(k, v)| (!v.is_empty() || k.starts_with("tag_")) && (k.as_str() == "description" || k.as_str() == "project" || k.starts_with("tag_") || k.as_str() == uda::TYPE || k.as_str() == uda::REF || uda::MEDIA.iter().any(|(n, _, _)| n == k)))
+        .filter(|(k, _)| lifecycle::carried(k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    props.extend([
+        (uda::STAGE.to_string(), Stage::Task.to_string()),
+        (uda::PREVIOUS.to_string(), e.key()),
+        (uda::TRACE.to_string(), trace.to_string()),
+    ]);
+    info!(entry = %e.uuid, new = %uuid, fields = props.len(), trace, "again: a new entry in progress copies the work's fields and links back; the finished one stays as it is");
+    Ok((vec![Write::Create { uuid, props }], format!("{} again: a new entry, in progress", e.title())))
+}
+
+/// What logging progress on `e` does first: a listed entry is promoted and a paused one
+/// resumed, since starting to read or watch it means it's in progress.
+pub fn start_writes(e: &Entry, acts: Option<bool>, trace: &str, now: DateTime<Local>) -> Result<Vec<Write>, String> {
+    Ok(match e.phase() {
+        Some(Phase::Listed) => promote_writes(e, acts, trace)?.0,
+        Some(Phase::Paused) => resume_writes(e, now)?.0,
+        _ => vec![],
+    })
 }
 
 /// forgelink's `!`: clear the action's state so the dispatcher runs it again.
@@ -582,6 +740,8 @@ pub mod tests {
             props: props.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             notes: vec![],
             children: vec![],
+            done: false,
+            finished: 0,
         }
     }
 
@@ -611,10 +771,10 @@ pub mod tests {
         assert_eq!(t.area(&b), "reading");
         assert_eq!(t.split(&b), Some(Split::Pages));
         assert_eq!(t.acts_on_promote("book"), None);
-        let rows = listing(std::slice::from_ref(&b), &t);
+        let rows = listing(std::slice::from_ref(&b), &t, false);
         let text: Vec<String> = rows.iter().map(|r| r.line.to_string()).collect();
         assert!(text[0].starts_with("No registry (test)"), "{text:?}");
-        assert!(text.iter().any(|l| l == "book · reading · 1 listed · 0 in progress"), "{text:?}");
+        assert!(text.iter().any(|l| l == "book · reading · 1 listed"), "{text:?}");
         assert!(text.iter().any(|l| l == "○ Dune  p. 142/604"), "{text:?}");
         assert_eq!(rows.iter().filter(|r| r.pick == Some(b.uuid)).count(), 1);
     }
@@ -687,13 +847,17 @@ pub mod tests {
         let mut b = book();
         let c = Child { uuid: Uuid::new_v4(), title: "Read Dune".into(), span: None, days: Some("daily".into()), scheduled: None, tags: vec![] };
         b.children.push(c.clone());
-        let (w, msg) = finish_writes(&b, &["moved".into()], Some("Loved it".into()));
+        let (w, msg) = finish_writes(&b, &["moved".into()], Some("Loved it".into()), false);
         assert_eq!(msg, "Finished Dune – moved");
         assert_eq!(w[1], Write::Annotate { uuid: b.uuid, text: "Loved it".into() });
         assert_eq!(&w[2..], &[Write::Done(b.uuid), Write::Delete(c.uuid)]);
 
         let (w, _) = promote_writes(&b, Some(true), "abcd1234").unwrap();
-        assert_eq!(w, vec![Write::Set { uuid: b.uuid, props: vec![("tend_stage".into(), Some("task".into())), ("tend_trace".into(), Some("abcd1234".into()))] }]);
+        assert_eq!(
+            w,
+            vec![Write::Set { uuid: b.uuid, props: vec![("tend_stage".into(), Some("task".into())), ("tend_trace".into(), Some("abcd1234".into())), ("tend_state".into(), None), ("tend_status".into(), None)] }],
+            "never acted: the lookup's state is cleared so the action runs"
+        );
         assert!(retry_writes(&b, "x").is_err());
         b.props.insert(uda::STAGE.into(), "task".into());
         assert!(promote_writes(&b, None, "x").is_err());
@@ -715,5 +879,134 @@ pub mod tests {
         vals2[2].1 = String::new();
         let (w, _) = edit_writes(&b, "Dune", &vals2).unwrap();
         assert!(matches!(&w[0], Write::Set { props, .. } if props.contains(&("page".into(), None))));
+    }
+
+    fn child(title: &str, span: Option<(u32, u32)>, days: Option<&str>) -> Child {
+        Child { uuid: Uuid::new_v4(), title: title.into(), span, days: days.map(str::to_string), scheduled: None, tags: vec![] }
+    }
+
+    fn set_of(w: &Write) -> (Uuid, Vec<(String, Option<String>)>) {
+        match w {
+            Write::Set { uuid, props } => (*uuid, props.clone()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn lists_group_by_phase_and_done_shows_on_request() {
+        let t = types();
+        let mut listed = book();
+        listed.props.insert("description".into(), "Anathem".into());
+        let mut reading = book();
+        reading.props.insert(uda::STAGE.into(), "task".into());
+        reading.props.insert(uda::STATE.into(), "done".into());
+        let mut promoted = book();
+        promoted.props.insert("description".into(), "Emma".into());
+        promoted.props.insert(uda::STAGE.into(), "task".into());
+        promoted.props.remove(uda::PAGE);
+        let mut paused = book();
+        paused.props.insert("description".into(), "Middlemarch".into());
+        paused.props.insert(uda::STAGE.into(), "paused".into());
+        let mut dropped = book();
+        dropped.props.insert("description".into(), "Ulysses".into());
+        dropped.props.insert(uda::STAGE.into(), "task".into());
+        dropped.props.insert(uda::OUTCOME.into(), "dropped".into());
+        dropped.done = true;
+        let all = [listed, reading, promoted, paused, dropped];
+        let text = |done| listing(&all, &t, done).iter().map(|r| r.line.to_string()).collect::<Vec<_>>();
+        let open = text(false);
+        assert_eq!(
+            &open[2..],
+            ["book · reading · 1 in progress · 1 not begun · 1 paused · 1 listed", "▸ Dune  p. 142/604  done", "▹ Emma  p. 0/604  waiting for the dispatcher", "‖ Middlemarch  p. 142/604", "○ Anathem  p. 142/604"]
+        );
+        let with_done = text(true);
+        assert_eq!(with_done[2], "book · reading · 1 in progress · 1 not begun · 1 paused · 1 listed · 1 dropped");
+        assert_eq!(with_done.last().unwrap(), "✗ Ulysses  p. 142/604");
+        assert_eq!(summary(&all, &t, false), "Lists · 1 in progress · 1 not begun · 1 paused · 1 listed");
+    }
+
+    #[test]
+    fn pause_holds_chunks_and_resume_puts_them_back_from_today() {
+        let mut b = book();
+        b.props.insert(uda::STAGE.into(), "task".into());
+        let c1 = child("Dune: pp. 143–200", Some((143, 200)), Some("sat,sun"));
+        let c2 = child("Dune: pp. 201–260", Some((201, 260)), Some("sat,sun"));
+        b.children = vec![c2.clone(), c1.clone()];
+        let (w, msg) = pause_writes(&b).unwrap();
+        assert_eq!(msg, "Paused Dune – 2 open chunks and sessions held");
+        assert_eq!(set_of(&w[0]).1, vec![(uda::STAGE.to_string(), Some("paused".to_string())), ("scheduled".to_string(), None)]);
+        assert_eq!(set_of(&w[1]).1, vec![(uda::STAGE.to_string(), Some("paused".to_string())), ("scheduled".to_string(), None)]);
+        assert!(resume_writes(&b, at(2026, 12, 27)).is_err(), "not paused");
+
+        b.props.insert(uda::STAGE.into(), "paused".into());
+        assert!(pause_writes(&b).is_err());
+        // Sunday 27 Dec: the chunks go on Sun 27, then Sat 2 Jan, in span order.
+        let (w, msg) = resume_writes(&b, at(2026, 12, 27)).unwrap();
+        assert_eq!(msg, "Resumed Dune – next on Sun 27");
+        assert_eq!(set_of(&w[0]).1, vec![(uda::STAGE.to_string(), Some("task".to_string()))]);
+        let day = |y, m, d| Some(day_epoch(chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()));
+        let sched = |u: Uuid| w.iter().map(set_of).find(|(id, _)| *id == u).unwrap().1;
+        assert_eq!(sched(c1.uuid), vec![(uda::STAGE.to_string(), None), ("scheduled".to_string(), day(2026, 12, 27))]);
+        assert_eq!(sched(c2.uuid)[1], ("scheduled".to_string(), day(2027, 1, 2)));
+    }
+
+    #[test]
+    fn unmark_lists_an_unstarted_entry_and_pauses_a_started_one() {
+        let mut b = book();
+        b.props.remove(uda::PAGE);
+        b.props.insert(uda::STAGE.into(), "task".into());
+        b.props.insert(uda::STATE.into(), "requested".into());
+        let c = child("Read Dune", None, Some("daily"));
+        b.children.push(c.clone());
+        let (w, msg) = unmark_writes(&b).unwrap();
+        assert_eq!(msg, "Dune is back on the list");
+        let (_, props) = set_of(&w[0]);
+        assert_eq!(props[0], (uda::STAGE.to_string(), Some("list".to_string())));
+        assert_eq!(props[1].0, uda::ACTED, "the action's state stays, and promoting again keeps it");
+        assert_eq!(w[1], Write::Delete(c.uuid));
+
+        b.finished = 1;
+        let (w, msg) = unmark_writes(&b).unwrap();
+        assert!(msg.starts_with("Paused Dune") && msg.ends_with("(it was started, so paused rather than listed)"), "{msg}");
+        assert_eq!(set_of(&w[0]).1[0], (uda::STAGE.to_string(), Some("paused".to_string())));
+
+        // Back on the list with tend_acted set, promoting keeps the action's state.
+        b.props.insert(uda::STAGE.into(), "list".into());
+        b.props.insert(uda::ACTED.into(), "1798000000".into());
+        let (w, msg) = promote_writes(&b, Some(true), "t").unwrap();
+        assert_eq!(msg, "Dune is in progress again");
+        assert_eq!(set_of(&w[0]).1.len(), 2, "stage and trace only");
+    }
+
+    #[test]
+    fn finishing_short_of_the_end_drops_and_again_makes_a_new_entry() {
+        let t = types();
+        let mut b = book();
+        b.props.insert(uda::STAGE.into(), "task".into());
+        assert!(drops(&b, &t), "p. 142 of 604");
+        let (w, msg) = finish_writes(&b, &[], None, true);
+        assert_eq!(msg, "Dropped Dune");
+        assert_eq!(set_of(&w[0]).1, vec![(uda::OUTCOME.to_string(), Some("dropped".to_string()))]);
+        b.props.insert(uda::PAGE.into(), "604".into());
+        assert!(!drops(&b, &t));
+
+        assert!(again_writes(&b, "t").is_err(), "still open");
+        b.done = true;
+        b.props.insert(uda::FEELINGS.into(), "moved".into());
+        b.props.insert("tag_forgelink".into(), String::new());
+        b.props.insert("end".into(), "1798000000".into());
+        let (w, msg) = again_writes(&b, "t").unwrap();
+        assert_eq!(msg, "Dune again: a new entry, in progress");
+        let Write::Create { uuid, props } = &w[0] else { panic!("{w:?}") };
+        assert_ne!(*uuid, b.uuid);
+        let get = |k: &str| props.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("description"), Some("Dune"));
+        assert_eq!(get(uda::PAGES_TOTAL), Some("604"));
+        assert_eq!(get(uda::STAGE), Some("task"));
+        assert_eq!(get(uda::PREVIOUS).map(str::to_string), Some(b.key()));
+        assert_eq!(get(uda::PAGE), None, "progress starts over");
+        assert_eq!(get(uda::FEELINGS), None);
+        assert_eq!(get("end"), None);
+        assert_eq!(get("tag_forgelink"), Some(""), "tags carried");
     }
 }

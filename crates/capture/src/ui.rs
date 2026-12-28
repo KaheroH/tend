@@ -2,10 +2,14 @@
 //! the current view, and a message line. The views:
 //!
 //! - Inbox: the note being typed, a row of buttons, and this replica's inbox, newest first.
-//! - Lists: every open list entry by type, as forgelink's Lists pane shows them. A tap opens one.
-//! - Detail: one entry's fields, open chunks and sessions, overview and notes, with its actions:
-//!   Log (progress), Finish, Promote, Retry and Edit.
-//! - Log: where you stopped, then feelings, then a note, as forgelink's `d` asks them.
+//! - Lists: every list entry by type, as forgelink's Lists pane shows them: in progress (`▸`),
+//!   paused (`‖`) and listed (`○`), and with Done on, finished (`✓`) and dropped (`✗`). A tap
+//!   opens one.
+//! - Detail: one entry's fields, open chunks and sessions, overview and notes, with the actions
+//!   its phase allows: Log (progress; it promotes a listed entry and resumes a paused one),
+//!   Promote, Pause, Resume, Unmark, Finish (Drop, when short of the end), Again, Retry, Edit.
+//! - Log: where you stopped, then feelings, then a note, as forgelink's `d` asks them. Finishing
+//!   asks feelings and a note, with a button to flip between finished and dropped.
 //! - Edit: the title and the area's fields, one per row.
 //!
 //! Everything is a tap (Termux sends touches as mouse events), and text comes from the on-screen
@@ -26,7 +30,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Paragraph, Wrap},
 };
-use tend::{Split, Stage, media};
+use tend::{Split, lifecycle::Phase, media};
 
 use crate::{
     lists::{self, Entry, Logged, Target, Types, Write},
@@ -45,11 +49,21 @@ enum Button {
     Back,
     Log,
     Finish,
+    Drop,
     Promote,
+    Pause,
+    Resume,
+    Unmark,
+    Again,
     Retry,
     Edit,
     Next,
     Cancel,
+    ShowDone,
+    HideDone,
+    /// In the finish flow: record it as dropped instead, or as finished instead.
+    AsDropped,
+    AsFinished,
 }
 
 impl Button {
@@ -66,8 +80,19 @@ impl Button {
             Button::Back => "Back",
             Button::Log => "Log",
             Button::Finish => "Finish",
+            Button::Drop => "Drop",
             Button::Promote if confirming => "Promote?",
             Button::Promote => "Promote",
+            Button::Pause => "Pause",
+            Button::Resume => "Resume",
+            Button::Unmark if confirming => "Unmark?",
+            Button::Unmark => "Unmark",
+            Button::Again if confirming => "Again?",
+            Button::Again => "Again",
+            Button::ShowDone => "Show done",
+            Button::HideDone => "Hide done",
+            Button::AsDropped => "As dropped",
+            Button::AsFinished => "As finished",
             Button::Retry => "Retry",
             Button::Edit => "Edit",
             Button::Next => "Next",
@@ -77,9 +102,10 @@ impl Button {
 
     fn color(self) -> Color {
         match self {
-            Button::Save | Button::Next | Button::Log => palette::tui::ok(),
-            Button::Delete => palette::tui::error(),
-            Button::Promote | Button::Finish => palette::tui::accent(),
+            Button::Save | Button::Next | Button::Log | Button::Resume => palette::tui::ok(),
+            Button::Delete | Button::Drop => palette::tui::error(),
+            Button::Promote | Button::Finish | Button::Again => palette::tui::accent(),
+            Button::Pause | Button::Unmark => palette::tui::warn(),
             Button::Lists | Button::Inbox => palette::tui::info(),
             _ => palette::tui::subtle(),
         }
@@ -87,7 +113,7 @@ impl Button {
 
     /// Buttons that act on a second tap, so a stray touch does nothing.
     fn confirms(self) -> bool {
-        matches!(self, Button::Delete | Button::Promote)
+        matches!(self, Button::Delete | Button::Promote | Button::Unmark | Button::Again)
     }
 }
 
@@ -120,7 +146,8 @@ enum Step {
 #[derive(Clone, Debug)]
 enum LogKind {
     Progress { split: Split, target: Target },
-    Finish,
+    /// Finishing the entry; `dropped` records it as given up part-way.
+    Finish { dropped: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +198,8 @@ struct Ui {
     /// The Lists cursor, as a row index (header rows are skipped), and its scroll offset.
     list_row: usize,
     list_offset: usize,
+    /// Lists shows finished and dropped entries too.
+    show_done: bool,
     detail_scroll: u16,
     unsynced: usize,
     sync: SyncState,
@@ -193,6 +222,7 @@ impl Ui {
             types,
             list_row: 0,
             list_offset: 0,
+            show_done: false,
             detail_scroll: 0,
             unsynced: 0,
             sync: SyncState::Never,
@@ -226,18 +256,21 @@ impl Ui {
                 }
                 b
             }
-            Mode::Lists => vec![Button::Inbox, Button::Sync, Button::Flow, Button::Quit],
+            Mode::Lists => vec![Button::Inbox, if self.show_done { Button::HideDone } else { Button::ShowDone }, Button::Sync, Button::Flow, Button::Quit],
             Mode::Detail(u) => {
                 let mut b = vec![Button::Back];
                 if let Some(e) = self.entry(*u) {
-                    if self.types.split(e).is_some() {
-                        b.push(Button::Log);
+                    let phase = e.phase();
+                    let finish = if lists::drops(e, &self.types) { Button::Drop } else { Button::Finish };
+                    let log = self.types.split(e).is_some().then_some(Button::Log);
+                    match phase {
+                        Some(Phase::Listed) => b.extend(log.into_iter().chain([Button::Promote, Button::Finish])),
+                        Some(Phase::InProgress) => b.extend(log.into_iter().chain([finish, Button::Pause, Button::Unmark])),
+                        Some(Phase::Paused) => b.extend([Button::Resume].into_iter().chain(log).chain([finish])),
+                        Some(Phase::Finished | Phase::Dropped) => b.push(Button::Again),
+                        None => {}
                     }
-                    b.push(Button::Finish);
-                    if matches!(e.stage(), Some(Stage::List | Stage::Logged)) {
-                        b.push(Button::Promote);
-                    }
-                    if e.state().is_some() {
+                    if !e.done && e.state().is_some() {
                         b.push(Button::Retry);
                     }
                     b.push(Button::Edit);
@@ -246,7 +279,11 @@ impl Ui {
             }
             Mode::Log(f) => {
                 let last = f.step == Step::Note || (f.step == Step::Feelings && f.note_given());
-                vec![if last { Button::Save } else { Button::Next }, Button::Cancel]
+                let mut b = vec![if last { Button::Save } else { Button::Next }, Button::Cancel];
+                if let LogKind::Finish { dropped } = f.kind {
+                    b.push(if dropped { Button::AsFinished } else { Button::AsDropped });
+                }
+                b
             }
             Mode::Edit(_) => vec![Button::Save, Button::Cancel],
         }
@@ -383,8 +420,18 @@ fn press(rt: &tokio::runtime::Runtime, store: &mut Store, cfg: &Config, ui: &mut
                 Err(e) => ui.message = format!("Not deleted: {e}"),
             }
         }
+        (Mode::Lists, b @ (Button::ShowDone | Button::HideDone)) => {
+            ui.show_done = b == Button::ShowDone;
+            tracing::debug!(show_done = ui.show_done, "lists: finished and dropped entries toggled");
+        }
+        (Mode::Log(f), b @ (Button::AsDropped | Button::AsFinished)) => {
+            let mut f = f.clone();
+            f.kind = LogKind::Finish { dropped: b == Button::AsDropped };
+            tracing::debug!(?b, "finish flow: recorded as dropped or finished, flipped by hand");
+            ui.mode = Mode::Log(f);
+        }
         (Mode::Detail(_), Button::Back) => ui.mode = Mode::Lists,
-        (Mode::Detail(u), b @ (Button::Log | Button::Finish | Button::Promote | Button::Retry | Button::Edit)) => {
+        (Mode::Detail(u), b @ (Button::Log | Button::Finish | Button::Drop | Button::Promote | Button::Pause | Button::Resume | Button::Unmark | Button::Again | Button::Retry | Button::Edit)) => {
             let Some(e) = ui.entry(*u).cloned() else { return Pressed::Nothing };
             let flow = |kind, step| LogFlow { entry: e.uuid, kind, step, input: String::new(), logged: Logged::default(), picked: vec![false; ui.types.feelings.len()], cursor: 0, offset: 0 };
             match b {
@@ -396,18 +443,33 @@ fn press(rt: &tokio::runtime::Runtime, store: &mut Store, cfg: &Config, ui: &mut
                     tracing::info!(entry = %e.uuid, split = split.as_str(), ?target, "logging progress");
                     ui.mode = Mode::Log(flow(LogKind::Progress { split, target }, step));
                 }
-                Button::Finish => ui.mode = Mode::Log(flow(LogKind::Finish, Step::Feelings)),
+                Button::Finish | Button::Drop => ui.mode = Mode::Log(flow(LogKind::Finish { dropped: b == Button::Drop }, Step::Feelings)),
                 Button::Edit => {
                     let area = ui.types.area(&e);
                     let values = media::fields(&area).iter().map(|f| (*f, e.get(f.name).unwrap_or("").to_string())).collect();
                     ui.mode = Mode::Edit(EditForm { entry: e.uuid, title: e.title().to_string(), values, focus: 0, offset: 0 });
                 }
-                Button::Promote | Button::Retry => {
+                Button::Promote | Button::Pause | Button::Resume | Button::Unmark | Button::Again | Button::Retry => {
                     let trace = new_trace();
                     let span = tracing::info_span!("action", %trace, action = ?b, entry = %e.uuid);
                     let _g = span.enter();
-                    let plan = if b == Button::Promote { lists::promote_writes(&e, ui.types.acts_on_promote(e.ty()), &trace) } else { lists::retry_writes(&e, &trace) };
-                    return commit(rt, store, ui, plan, Mode::Detail(e.uuid));
+                    let plan = match b {
+                        Button::Promote => lists::promote_writes(&e, ui.types.acts_on_promote(e.ty()), &trace),
+                        Button::Pause => lists::pause_writes(&e),
+                        Button::Resume => lists::resume_writes(&e, chrono::Local::now()),
+                        Button::Unmark => lists::unmark_writes(&e),
+                        Button::Again => lists::again_writes(&e, &trace),
+                        _ => lists::retry_writes(&e, &trace),
+                    };
+                    // Again opens the new entry.
+                    let after = match (&plan, b) {
+                        (Ok((w, _)), Button::Again) => match w.first() {
+                            Some(Write::Create { uuid, .. }) => Mode::Detail(*uuid),
+                            _ => Mode::Detail(e.uuid),
+                        },
+                        _ => Mode::Detail(e.uuid),
+                    };
+                    return commit(rt, store, ui, plan, after);
                 }
                 _ => {}
             }
@@ -489,12 +551,29 @@ fn finish_log(rt: &tokio::runtime::Runtime, store: &mut Store, ui: &mut Ui, e: E
     let Mode::Log(f) = &ui.mode else { return Pressed::Nothing };
     let f = f.clone();
     let trace = new_trace();
-    let action = if matches!(f.kind, LogKind::Finish) { "finish" } else { "log" };
+    let action = match f.kind {
+        LogKind::Finish { dropped: true } => "drop",
+        LogKind::Finish { dropped: false } => "finish",
+        LogKind::Progress { .. } => "log",
+    };
     let span = tracing::info_span!("action", %trace, action, entry = %e.uuid);
     let _g = span.enter();
     let (plan, after) = match &f.kind {
-        LogKind::Progress { split, target } => (lists::progress_writes(&e, *split, target, &f.logged, chrono::Local::now()), Mode::Detail(e.uuid)),
-        LogKind::Finish => (Ok(lists::finish_writes(&e, &f.logged.feelings, f.logged.note.clone())), Mode::Lists),
+        LogKind::Progress { split, target } => {
+            // Logging means it's being read or watched: a listed entry is promoted first, a
+            // paused one resumed, in the same commit.
+            let now = chrono::Local::now();
+            let plan = lists::start_writes(&e, ui.types.acts_on_promote(e.ty()), &trace, now).and_then(|mut first| {
+                if !first.is_empty() {
+                    tracing::info!(entry = %e.uuid, phase = ?e.phase(), writes = first.len(), "logging on an entry not in progress: it goes in progress first");
+                }
+                let (w, msg) = lists::progress_writes(&e, *split, target, &f.logged, now)?;
+                first.extend(w);
+                Ok((first, msg))
+            });
+            (plan, Mode::Detail(e.uuid))
+        }
+        LogKind::Finish { dropped } => (Ok(lists::finish_writes(&e, &f.logged.feelings, f.logged.note.clone(), *dropped)), Mode::Lists),
     };
     commit(rt, store, ui, plan, after)
 }
@@ -586,23 +665,28 @@ fn key(ui: &mut Ui, k: KeyEvent) -> Option<Button> {
         (Mode::Log(_), KeyCode::Esc | KeyCode::Char('h')) => Some(Button::Cancel),
         (Mode::Detail(_), KeyCode::Esc | KeyCode::Char('h')) => Some(Button::Back),
         // forgelink's keys for the same actions, and l for Log; only the ones shown apply.
-        (Mode::Detail(_), KeyCode::Char(c @ ('l' | 'd' | '+' | '!' | 'Y'))) => {
-            let b = match c {
-                'l' => Button::Log,
-                'd' => Button::Finish,
-                '+' => Button::Promote,
-                '!' => Button::Retry,
-                _ => Button::Edit,
+        (Mode::Detail(_), KeyCode::Char(c @ ('l' | 'd' | '+' | 'z' | '-' | '!' | 'Y'))) => {
+            let shown = ui.buttons();
+            let candidates: &[Button] = match c {
+                'l' => &[Button::Log],
+                'd' => &[Button::Finish, Button::Drop],
+                '+' => &[Button::Promote, Button::Again],
+                'z' => &[Button::Pause, Button::Resume],
+                '-' => &[Button::Unmark],
+                '!' => &[Button::Retry],
+                _ => &[Button::Edit],
             };
-            ui.buttons().contains(&b).then_some(b)
+            candidates.iter().copied().find(|b| shown.contains(b))
         }
+        (Mode::Lists, KeyCode::Char('v')) => Some(if ui.show_done { Button::HideDone } else { Button::ShowDone }),
+        (Mode::Log(_), KeyCode::Tab) => ui.buttons().into_iter().find(|b| matches!(b, Button::AsDropped | Button::AsFinished)),
         (Mode::Lists, KeyCode::Esc | KeyCode::Char('h')) => Some(Button::Inbox),
         _ => None,
     }
 }
 
 fn list_picks(ui: &Ui) -> Vec<Option<uuid::Uuid>> {
-    lists::listing(&ui.entries, &ui.types).into_iter().map(|r| r.pick).collect()
+    lists::listing(&ui.entries, &ui.types, ui.show_done).into_iter().map(|r| r.pick).collect()
 }
 
 fn open(ui: &mut Ui, uuid: uuid::Uuid) {
@@ -786,7 +870,8 @@ fn draw(f: &mut Frame, ui: &mut Ui) {
         Mode::Inbox => "Inbox",
         Mode::Lists => "Lists",
         Mode::Detail(_) => "Entry",
-        Mode::Log(l) if matches!(l.kind, LogKind::Finish) => "Finish",
+        Mode::Log(l) if matches!(l.kind, LogKind::Finish { dropped: true }) => "Drop",
+        Mode::Log(l) if matches!(l.kind, LogKind::Finish { .. }) => "Finish",
         Mode::Log(_) => "Log",
         Mode::Edit(_) => "Edit",
     };
@@ -884,7 +969,7 @@ fn draw_inbox(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], butt
 }
 
 fn draw_lists(f: &mut Frame, ui: &mut Ui, area: Rect) {
-    let rows = lists::listing(&ui.entries, &ui.types);
+    let rows = lists::listing(&ui.entries, &ui.types, ui.show_done);
     if rows.get(ui.list_row).is_none_or(|r| r.pick.is_none()) {
         ui.list_row = rows.iter().position(|r| r.pick.is_some()).unwrap_or(0);
     }
@@ -903,7 +988,7 @@ fn draw_lists(f: &mut Frame, ui: &mut Ui, area: Rect) {
         lines.push(line);
     }
     f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(format!(" {} – tap one to open it ", lists::summary(&ui.entries, &ui.types))).border_style(dim())),
+        Paragraph::new(lines).block(Block::bordered().title(format!(" {} – tap one to open it ", lists::summary(&ui.entries, &ui.types, ui.show_done))).border_style(dim())),
         area,
     );
 }
@@ -918,7 +1003,7 @@ fn draw_log(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], button
                 (LogKind::Progress { split, .. }, Step::Reached) => lists::reached_prompt(&e, *split),
                 (LogKind::Progress { target: Target::Chunk(c), .. }, _) => format!("{}: a note, with the time first if you like: `45m The Fremen at last`", c.title),
                 (LogKind::Progress { .. }, _) => format!("{}: a note on this session, if you like", e.title()),
-                (LogKind::Finish, _) => format!("{}: a closing note or review, if you like", e.title()),
+                (LogKind::Finish { .. }, _) => format!("{}: a closing note or review, if you like", e.title()),
             };
             // As tall as the wrapped prompt and input, so the buttons sit right under them.
             let width = usize::from(area.width.saturating_sub(2).max(1));
@@ -956,7 +1041,8 @@ fn draw_log(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], button
                 ui.taps.push((Rect { y: inner.y + y as u16, height: 1, ..inner }, Tap::Feeling(i)));
             }
             let what = match &flow.kind {
-                LogKind::Finish => e.title().to_string(),
+                LogKind::Finish { dropped: true } => format!("{} (dropped{})", e.title(), lists::progress(&e, &ui.types).replace("  ", " at ")),
+                LogKind::Finish { dropped: false } => e.title().to_string(),
                 LogKind::Progress { split, .. } => match flow.logged.reached {
                     Some(r) => format!("{} to {} {r}", e.title(), split.place()),
                     None => e.title().to_string(),
@@ -1034,7 +1120,7 @@ mod tests {
         let s = screen(&mut ui, 50, 24);
         assert!(s.contains("author     Frank Herbert"), "{s}");
         assert!(s.contains("Promote"), "{s}");
-        assert_eq!(ui.buttons(), [Button::Back, Button::Log, Button::Finish, Button::Promote, Button::Edit]);
+        assert_eq!(ui.buttons(), [Button::Back, Button::Log, Button::Promote, Button::Finish, Button::Edit]);
 
         press(&rt, &mut store, &cfg, &mut ui, Button::Log, &tx);
         assert!(screen(&mut ui, 50, 24).contains("you were on page 142 of 604"));
@@ -1057,6 +1143,67 @@ mod tests {
         assert_eq!(ui.message, "Dune: 230/604 pages");
         assert!(matches!(ui.mode, Mode::Detail(u) if u == entry));
         assert_eq!(ui.entry(entry).and_then(|e| e.num("page")), Some(230));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Pause, resume, drop and again from the phone, on a temp replica.
+    #[test]
+    fn an_entry_pauses_resumes_drops_and_goes_again() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!("jot-ui-{}", uuid::Uuid::new_v4()));
+        let mut store = rt.block_on(Store::open(&dir)).unwrap();
+        let entry = uuid::Uuid::new_v4();
+        let chunk = uuid::Uuid::new_v4();
+        let p = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        rt.block_on(store.apply(vec![
+            Write::Create { uuid: entry, props: p(&[("description", "Dune"), ("project", "life.reading.dune"), ("tend_type", "book"), ("tend_stage", "task"), ("page", "142"), ("pages_total", "604")]) },
+            Write::Create { uuid: chunk, props: p(&[("description", "Dune: pp. 143–200"), (lists::PARENT, &format!("task:{entry}")), ("tend_from", "143"), ("tend_to", "200"), ("scheduled", "1798351200")]) },
+        ]))
+        .unwrap();
+        let cfg = Config { server_url: None, client_id: None, encryption_secret_file: None, data_dir: Some(dir.clone()), feelings: None };
+        let (tx, _rx) = mpsc::channel();
+        let mut ui = Ui::new(lists::tests::types());
+        reload(&rt, &mut store, &mut ui);
+        open(&mut ui, entry);
+        assert_eq!(ui.buttons(), [Button::Back, Button::Log, Button::Drop, Button::Pause, Button::Unmark, Button::Edit]);
+
+        assert_eq!(press(&rt, &mut store, &cfg, &mut ui, Button::Pause, &tx), Pressed::Wrote);
+        assert_eq!(ui.message, "Paused Dune – 1 open chunks and sessions held");
+        let e = ui.entry(entry).unwrap();
+        assert_eq!((e.phase(), e.children[0].scheduled), (Some(Phase::Paused), None));
+        assert_eq!(ui.buttons(), [Button::Back, Button::Resume, Button::Log, Button::Drop, Button::Edit]);
+        ui.mode = Mode::Lists;
+        assert!(screen(&mut ui, 50, 24).contains("‖ Dune  p. 142/604"));
+        open(&mut ui, entry);
+
+        assert_eq!(press_key(&mut ui, KeyCode::Char('z')), Some(Button::Resume));
+        press(&rt, &mut store, &cfg, &mut ui, Button::Resume, &tx);
+        let e = ui.entry(entry).unwrap();
+        assert_eq!(e.phase(), Some(Phase::InProgress));
+        assert!(e.children[0].scheduled.is_some(), "back on the plan");
+
+        // Drop: short of the end, so the finish flow starts as dropped and can flip.
+        assert_eq!(press_key(&mut ui, KeyCode::Char('d')), Some(Button::Drop));
+        press(&rt, &mut store, &cfg, &mut ui, Button::Drop, &tx);
+        assert!(screen(&mut ui, 50, 24).contains("Dune (dropped at p. 142/604): how did it feel?"));
+        assert_eq!(ui.buttons(), [Button::Next, Button::Cancel, Button::AsFinished]);
+        press(&rt, &mut store, &cfg, &mut ui, Button::AsFinished, &tx);
+        assert_eq!(press_key(&mut ui, KeyCode::Tab), Some(Button::AsDropped));
+        press(&rt, &mut store, &cfg, &mut ui, Button::AsDropped, &tx);
+        press(&rt, &mut store, &cfg, &mut ui, Button::Next, &tx);
+        assert_eq!(press(&rt, &mut store, &cfg, &mut ui, Button::Save, &tx), Pressed::Wrote);
+        assert_eq!(ui.message, "Dropped Dune");
+        assert!(!screen(&mut ui, 50, 24).contains("✗ Dune"), "finished entries are hidden until Done is on");
+        press(&rt, &mut store, &cfg, &mut ui, Button::ShowDone, &tx);
+        assert!(screen(&mut ui, 50, 24).contains("✗ Dune"));
+
+        open(&mut ui, entry);
+        assert_eq!(ui.buttons(), [Button::Back, Button::Again, Button::Edit]);
+        press(&rt, &mut store, &cfg, &mut ui, Button::Again, &tx);
+        let Mode::Detail(new) = ui.mode else { panic!("Again opens the new entry") };
+        assert_ne!(new, entry);
+        let n = ui.entry(new).unwrap();
+        assert_eq!((n.phase(), n.num("page"), n.get("tend_previous").map(str::to_string)), (Some(Phase::InProgress), None, Some(format!("task:{entry}"))));
         let _ = std::fs::remove_dir_all(dir);
     }
 

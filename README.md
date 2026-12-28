@@ -14,12 +14,13 @@ A task's `tend_stage` says where it is in its life:
 
 ```
 inbox   jotted (on the phone, or with w in forgelink), not looked at yet
-list    triaged into a type with m: "a film I want to watch some day"
-task    promoted with +: the dispatcher acts on it now
+list    triaged into a type with m: "a film I want to watch some day"; looked up
+task    promoted with +: in progress, and the dispatcher acts on it
+paused  started and set aside (z): off the plan, its open chunks held back with it
 logged  watched or read ad hoc (J in forgelink), never listed: only looked up
 ```
 
-Triage gives the item a type and moves it to `life.<area>.<slug>` (the type's area), so it lands in forgelink's life areas like any other task. Promoting a list item, or a timer's task coming due, is what makes the dispatcher run the type's action. The result goes back onto the task:
+Triage gives the item a type and moves it to `life.<area>.<slug>` (the type's area), so it lands in forgelink's life areas like any other task. The dispatcher runs the type's `lookup` on a list item, so its year, pages, runtime and the rest are there before it's begun, and nothing is requested or downloaded. Promoting a list item, or a timer's task coming due, is what makes the dispatcher run the type's action. The result goes back onto the task:
 
 ```
 tend_state   running, requested, wanted, grabbed, ready, done, failed
@@ -27,11 +28,32 @@ tend_status  one line from the action ("Radarr: added", "in Jellyfin", "exited 3
 tend_ref     the app's own id (radarr:42)
 tend_file    a file the action produced (the paper's PDF)
 tend_trace   the trace ID the run logged under, in every app it touched
+tend_acted   when the action first ran
 ```
+
+How an entry moves between those stages is `tend::lifecycle`, which forgelink and jot both follow:
+
+```
+promote (+)     list or logged → task. The state and status are cleared while tend_acted is
+                empty (the state is the lookup's), so the action runs once; after that,
+                promoting again keeps the action's state.
+pause (z)       task → paused, the entry's and its open chunks' scheduled cleared, the chunks
+                at tend_stage:paused. Resume (z or +) → task, the chunks back on the plan from
+                today, in span order on their weekdays, each session on its next weekday.
+unmark (-)      task → list when nothing was logged on it (its unstarted chunks deleted),
+                else → paused. tend_acted is set when it has a state.
+finish (d)      done, with feelings and a note. Short of a known end (p. 143 of 428) it's
+                dropped instead: tend_outcome:dropped. Either can be flipped when finishing.
+again (+)       on a finished or dropped entry: a new entry at task, with the work's fields
+                but not the progress or feelings, and tend_previous naming the old one,
+                which stays finished.
+```
+
+Logging progress on a listed entry promotes it, and on a paused one resumes it.
 
 Actions also store what they found about the thing, in shared UDAs every app can read offline (`uda::MEDIA`): `author`, `pages_total`, `released` (the year), `runtime` (minutes; per episode for a series), `director`, `genres`, `overview`, `episodes_total`, `artist`, `tracks`, `venue` and `doi`. The year is `released` rather than `year` because Taskwarrior reads `year:1995` as description text, not an attribute, so `task modify` would rename the task. `page` and `episode` hold how far you've got, and `feelings` (comma-separated) what you logged on finishing it. `words_total` is the words in the whole text, counted from a paper's PDF (or set by hand on a book), for reading time. A chunk of an entry (`pp. 101–200`) carries the span it covers in `tend_from` and `tend_to`. An open session (`Read Dune`) has no span until it's finished: `tend_days` holds the weekdays it rolls on (`sat,sun`, or `daily`), and `tend_minutes` the time it took, when given.
 
-A `logged` entry is never acted on, so nothing is requested or downloaded for it. The dispatcher runs the type's `lookup` once instead, when it has one, and writes its fields and state like an action's, finished entries included (a film logged ad hoc is completed as it's logged). A lookup is never followed, and its `done` doesn't complete the entry.
+A `list` or `logged` entry is never acted on, so nothing is requested or downloaded for it. The dispatcher runs the type's `lookup` once instead, when it has one, and writes its fields and state like an action's, finished entries included (a film logged ad hoc is completed as it's logged). A lookup is never followed, and its `done` doesn't complete the entry. A `paused` entry is never acted on, but an action still in progress (a download) keeps being followed.
 
 `ready`, `done` and `failed` are terminal. Any other state is followed: the type's `follow` command runs every `follow_every` until it reaches one. `done` also completes the task. `ready` leaves it open, because the preparation is finished and the watching, listening or reading is yours. `!` in forgelink clears the state, so the next sweep runs it again.
 
@@ -134,24 +156,31 @@ Progress on a game is time (`split = "time"`): forgelink logs each session as a 
 
 `jot` is the inbox on the phone. It runs in Termux and needs no physical keyboard: everything is a tap (Termux sends touches as mouse events), and text comes from the on-screen keyboard. Notes go into the phone's own taskchampion replica as `tend_stage:inbox` tasks, so it works offline. It syncs with htpc's server at start, two seconds after each change, every five minutes while open, and on Sync. forgelink's Inbox shows the notes after htpc's next sync.
 
-Lists shows what forgelink's Lists pane does: every open entry at stage `list`, `task` or `logged`, by type, list items (`○`) before the rest (`▸`, with the action's state). Each row has its short progress (`p. 143/428`, `1995 · 170 min`, `5h/~20h`). A tap opens an entry: its type, area and stage, every field it has set, its open chunks and sessions, its overview and its notes. Tap the lower half to page down, the upper half to page up. From there:
+Lists shows what forgelink's Lists pane does: every entry by type, in progress (`▸`, with the action's state), in progress with nothing logged yet (`▹`), paused (`‖`), then listed (`○`). Show done adds finished (`✓`) and dropped (`✗`) ones. Each row has its short progress (`p. 143/428`, `1995 · 170 min`, `5h/~20h`). A tap opens an entry: its type, area and phase, every field it has set, its open chunks and sessions, its overview and its notes. Tap the lower half to page down, the upper half to page up. The buttons are the ones its phase allows:
 
 ```
 Log      where you stopped (`230`, `230 45m`; for a game `1h30m Beat the second boss`),
          then feelings, then a note: finishes the open session (and puts the next on its
          next weekday after today), else the earliest chunk, else records a finished session
-         of its own; the entry's page, episode or played moves up, never down
-Finish   feelings, then a closing note: done, and its open chunks and sessions deleted
-Promote  list or logged → task, with a new tend_trace; acts on the second tap
+         of its own; the entry's page, episode or played moves up, never down. A listed
+         entry is promoted and a paused one resumed in the same commit
+Finish   feelings, then a closing note: done, and its open chunks and sessions deleted.
+         Drop, when it's short of its end, does the same with tend_outcome:dropped;
+         As finished / As dropped flips it
+Promote  list or logged → in progress, with a new tend_trace; acts on the second tap
+Pause    in progress → paused, its open chunks unscheduled and held
+Resume   paused → in progress, its held chunks scheduled again from today
+Unmark   in progress → list, or paused once something was logged; acts on the second tap
+Again    a finished or dropped entry → a new entry in progress; acts on the second tap
 Retry    clears tend_state and tend_status, for the dispatcher to run it again
 Edit     the title and the area's fields; an empty field is removed
 ```
 
-These write what forgelink's `d`, `+`, `!` and `Y` write, so the Diary, Stats and the dispatcher read them the same way after htpc syncs. The dispatcher only acts once htpc's replica has the change.
+These write what forgelink's `d`, `+`, `z`, `-`, `!` and `Y` write, so the Diary, Stats and the dispatcher read them the same way after htpc syncs. The dispatcher only acts once htpc's replica has the change.
 
 The phone has no NixOS config, so jot reads `~/.config/tend/registry.toml` and `types.toml` (or `$TEND_REGISTRY`, `$TEND_TYPES`) only if you copy them over from a personal host. Without them, an entry's area comes from its project (`life.<area>.…`) and its unit from the area: pages for reading, time for playing, episodes for watching when it has `episodes_total`. Lists then says so on its first line, and Promote can't say whether the type's action runs.
 
-With a keyboard, n/e (or the arrows) move, i or Enter opens, h or Esc goes back, Space ticks a feeling, and Ctrl-l switches between Inbox and Lists.
+With a keyboard, n/e (or the arrows) move, i or Enter opens, h or Esc goes back, Space ticks a feeling, Tab flips finished and dropped, v toggles done in Lists, and Ctrl-l switches between Inbox and Lists. On an entry, forgelink's keys press the buttons: l Log, d Finish or Drop, + Promote or Again, z Pause or Resume, - Unmark, ! Retry, Y Edit.
 
 Build it in Termux:
 

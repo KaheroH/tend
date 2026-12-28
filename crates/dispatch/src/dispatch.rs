@@ -45,8 +45,9 @@ pub fn decide(task: &Value, ty: &TaskType, now: DateTime<Utc>, ours: bool, follo
     }
     let state = State::parse(taskw::s(task, uda::STATE));
     let stage = taskw::s(task, uda::STAGE);
-    // Logged ad hoc: looked up once, and never acted on or followed, so nothing is requested.
-    if stage == tend::Stage::Logged.as_str() {
+    // Listed, or logged ad hoc: looked up once, and never acted on or followed, so nothing is
+    // requested. A list item that was promoted and unmarked keeps its action's state: skipped.
+    if stage == tend::Stage::Logged.as_str() || stage == tend::Stage::List.as_str() {
         return match state {
             None if !ty.lookup.is_empty() => Decision::Run(Job::Lookup),
             Some(State::Running) => Decision::Rerun,
@@ -164,8 +165,14 @@ impl Dispatcher {
                     }
                     if job != Job::Follow {
                         // Mark it first, so forgelink shows it as running and a sweep woken by
-                        // this write doesn't start it twice.
-                        self.task.modify(&uuid, &[format!("{}:running", uda::STATE), format!("{}:", uda::STATUS)])?;
+                        // this write doesn't start it twice. The first act is dated, so
+                        // promoting it again (after a pause or unmark) doesn't rerun it.
+                        let mut mods = vec![format!("{}:running", uda::STATE), format!("{}:", uda::STATUS)];
+                        if job == Job::Act && taskw::s(t, uda::ACTED).is_empty() {
+                            tracing::info!(%uuid, ty = %ty_name, "first run of this entry's action: tend_acted set, so promoting it again keeps the action's state");
+                            mods.push(format!("{}:now", uda::ACTED));
+                        }
+                        self.task.modify(&uuid, &mods)?;
                     }
                     let trace_id = Some(taskw::s(t, uda::TRACE)).filter(|s| !s.is_empty()).map(str::to_string);
                     let adopted = trace_id.is_some();
@@ -446,6 +453,22 @@ mod tests {
         let running = json!({"tend_stage": "logged", "tend_state": "running"});
         assert_eq!(decide(&running, &t, now(), false, true), Decision::Rerun);
         assert_eq!(decide(&logged, &ty(Trigger::Promote, true), now(), false, true), Decision::Skip, "no lookup command");
+    }
+
+    #[test]
+    fn list_items_are_looked_up_and_paused_entries_never_acted_on() {
+        let mut t = ty(Trigger::Promote, true);
+        t.lookup = vec!["z".into()];
+        let listed = json!({"tend_stage": "list"});
+        assert_eq!(decide(&listed, &t, now(), false, true), Decision::Run(Job::Lookup));
+        let looked = json!({"tend_stage": "list", "tend_state": "done"});
+        assert_eq!(decide(&looked, &t, now(), false, true), Decision::Skip);
+        let unmarked = json!({"tend_stage": "list", "tend_state": "grabbed"});
+        assert_eq!(decide(&unmarked, &t, now(), false, true), Decision::Skip, "an unmarked entry's action isn't followed");
+        let paused = json!({"tend_stage": "paused"});
+        assert_eq!(decide(&paused, &t, now(), false, true), Decision::Skip, "not acted on");
+        let paused_grabbed = json!({"tend_stage": "paused", "tend_state": "grabbed"});
+        assert_eq!(decide(&paused_grabbed, &t, now(), false, true), Decision::Run(Job::Follow), "a download keeps being followed");
     }
 
     #[test]
