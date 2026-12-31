@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 tend = { path = "../tend" }
-flowmap = { git = "https://github.com/KaheroH/flowmap", rev = "28cce6470efb79c5aebeffef7745fa3311aa57a7" }
+flowmap = { git = "https://github.com/KaheroH/flowmap", rev = "ee22d04ad9e552aa19c360ce0dfbe243b499c073" }
 palette = { git = "https://github.com/KaheroH/palette", branch = "root" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 color-eyre = "0.6"

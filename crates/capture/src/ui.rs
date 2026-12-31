@@ -23,6 +23,7 @@ use std::{
 
 use color_eyre::eyre::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
+use palette::tui::chrome;
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Position, Rect},
@@ -290,10 +291,6 @@ impl Ui {
     }
 }
 
-fn style_fg() -> Style {
-    Style::new().fg(palette::tui::fg()).bg(palette::tui::bg())
-}
-
 fn new_trace() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..8].to_string()
 }
@@ -312,7 +309,7 @@ pub fn run(cfg: Config, flow: flowmap::Flow) -> Result<()> {
     let mut sync_at = Some(Instant::now());
     let res: Result<()> = (|| {
         loop {
-            terminal.draw(|f| if ui.flow_open { view.render(f, f.area()) } else { draw(f, &mut ui) })?;
+            terminal.draw(|f| if ui.flow_open { view.render(f, f.area()) } else { draw(f, &mut ui, view.flow()) })?;
             if let Ok(r) = rx.try_recv() {
                 ui.sync = match r {
                     Ok(sent) => SyncState::Ok { at: chrono::Local::now(), sent },
@@ -858,13 +855,12 @@ fn dim() -> Style {
     Style::new().fg(palette::tui::muted())
 }
 
-fn draw(f: &mut Frame, ui: &mut Ui) {
+fn draw(f: &mut Frame, ui: &mut Ui, flow: &flowmap::Flow) {
     let area = f.area();
-    f.render_widget(Block::new().style(style_fg()), area);
     ui.taps.clear();
     let rows = button_rows(area.width, &ui.buttons(), ui.confirm);
     let buttons_h = rows.len() as u16 * 3;
-    let [status_a, body_a, msg_a] = Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    let [status_a, body_a, msg_a] = chrome::frame(f, area);
 
     let view = match &ui.mode {
         Mode::Inbox => "Inbox",
@@ -886,14 +882,12 @@ fn draw(f: &mut Frame, ui: &mut Ui) {
         SyncState::Ok { .. } => Style::new().fg(palette::tui::ok()),
         _ => dim(),
     };
-    f.render_widget(
-        Line::from(vec![
-            Span::styled("jot ", Style::new().fg(palette::tui::accent())),
-            Span::styled(format!("· {view} · {} unsynced · ", ui.unsynced), dim()),
-            Span::styled(status, status_style),
-        ]),
-        status_a,
-    );
+    let segs = [
+        Line::styled(view, Style::new().fg(palette::tui::accent())),
+        Line::from(format!("{} unsynced", ui.unsynced)),
+        Line::styled(status, status_style),
+    ];
+    f.render_widget(chrome::bar(chrome::header("jot", segs)), status_a);
 
     match &ui.mode {
         Mode::Inbox => draw_inbox(f, ui, body_a, &rows, buttons_h),
@@ -916,7 +910,7 @@ fn draw(f: &mut Frame, ui: &mut Ui) {
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: false })
                     .scroll((ui.detail_scroll, 0))
-                    .block(Block::bordered().title(" tap the lower half to page down, the upper to page up ").border_style(dim())),
+                    .block(chrome::block(" tap the lower half to page down, the upper to page up ", false)),
                 detail_a,
             );
         }
@@ -927,7 +921,12 @@ fn draw(f: &mut Frame, ui: &mut Ui) {
             draw_edit(f, ui, form_a);
         }
     }
-    f.render_widget(Line::styled(ui.message.clone(), Style::new().fg(palette::tui::subtle())), msg_a);
+    // The last action's message, else a recent warning or error, else nothing to say.
+    let foot = match flow.latest_problem(std::time::Duration::from_secs(chrome::PROBLEM_SECS)) {
+        Some(p) if ui.message.is_empty() => chrome::problem(&p.at.format("%H:%M:%S").to_string(), p.level, p.text),
+        _ => chrome::hints(&ui.message),
+    };
+    f.render_widget(chrome::bar(foot), msg_a);
 }
 
 fn draw_inbox(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], buttons_h: u16) {
@@ -936,7 +935,7 @@ fn draw_inbox(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], butt
     f.render_widget(
         Paragraph::new(format!("{}▏", ui.input))
             .wrap(Wrap { trim: false })
-            .block(Block::bordered().title(" Note ").border_style(Style::new().fg(palette::tui::info()))),
+            .block(chrome::block(" Note ", true)),
         input_a,
     );
     draw_buttons(f, ui, buttons_a, rows);
@@ -957,13 +956,13 @@ fn draw_inbox(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], butt
             Span::styled(format!("  {}", age.unwrap_or_default()), dim()),
         ]);
         if ui.cursor == Some(i) {
-            l = l.patch_style(Style::new().bg(palette::tui::selection()));
+            l = l.patch_style(chrome::selected(true));
         }
         lines.push(l);
         ui.taps.push((Rect { y: inner.y + row as u16, height: 1, ..inner }, Tap::Note(i)));
     }
     f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(format!(" Inbox ({}) – tap a note to pick it ", ui.notes.len())).border_style(dim())),
+        Paragraph::new(lines).block(chrome::block(format!(" Inbox ({}) – tap a note to pick it ", ui.notes.len()), false)),
         list_a,
     );
 }
@@ -981,14 +980,14 @@ fn draw_lists(f: &mut Frame, ui: &mut Ui, area: Rect) {
         let mut line = r.line;
         if let Some(u) = r.pick {
             if i == ui.list_row {
-                line = line.patch_style(Style::new().bg(palette::tui::selection()));
+                line = line.patch_style(chrome::selected(true));
             }
             ui.taps.push((Rect { y: inner.y + y as u16, height: 1, ..inner }, Tap::Entry(u)));
         }
         lines.push(line);
     }
     f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title(format!(" {} – tap one to open it ", lists::summary(&ui.entries, &ui.types, ui.show_done))).border_style(dim())),
+        Paragraph::new(lines).block(chrome::block(format!(" {} – tap one to open it ", lists::summary(&ui.entries, &ui.types, ui.show_done)), false)),
         area,
     );
 }
@@ -1013,7 +1012,7 @@ fn draw_log(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], button
             f.render_widget(
                 Paragraph::new(vec![Line::styled(prompt, dim()), Line::default(), Line::raw(format!("{}▏", flow.input))])
                     .wrap(Wrap { trim: false })
-                    .block(Block::bordered().title(" Log ").border_style(Style::new().fg(palette::tui::info()))),
+                    .block(chrome::block(" Log ", true)),
                 prompt_a,
             );
             draw_buttons(f, ui, buttons_a, rows);
@@ -1035,7 +1034,7 @@ fn draw_log(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], button
                     Span::raw(name.clone()),
                 ]);
                 if i == flow.cursor {
-                    l = l.patch_style(Style::new().bg(palette::tui::selection()));
+                    l = l.patch_style(chrome::selected(true));
                 }
                 lines.push(l);
                 ui.taps.push((Rect { y: inner.y + y as u16, height: 1, ..inner }, Tap::Feeling(i)));
@@ -1048,7 +1047,7 @@ fn draw_log(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], button
                     None => e.title().to_string(),
                 },
             };
-            f.render_widget(Paragraph::new(lines).block(Block::bordered().title(format!(" {what}: how did it feel? ")).border_style(dim())), list_a);
+            f.render_widget(Paragraph::new(lines).block(chrome::block(format!(" {what}: how did it feel? "), false)), list_a);
         }
     }
 }
@@ -1069,12 +1068,12 @@ fn draw_edit(f: &mut Frame, ui: &mut Ui, area: Rect) {
         let caret = if i == form.focus { "▏" } else { "" };
         let mut l = Line::from(vec![Span::styled(format!("{label:<10} "), dim()), Span::raw(format!("{value}{caret}"))]);
         if i == form.focus {
-            l = l.patch_style(Style::new().bg(palette::tui::selection()));
+            l = l.patch_style(chrome::selected(true));
         }
         lines.push(l);
         ui.taps.push((Rect { y: inner.y + y as u16, height: 1, ..inner }, Tap::Field(i)));
     }
-    f.render_widget(Paragraph::new(lines).block(Block::bordered().title(" tap a field, then type ").border_style(dim())), area);
+    f.render_widget(Paragraph::new(lines).block(chrome::block(" tap a field, then type ", false)), area);
 }
 
 #[cfg(test)]
@@ -1085,7 +1084,8 @@ mod tests {
 
     fn screen(ui: &mut Ui, w: u16, h: u16) -> String {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| draw(f, ui)).unwrap();
+        let flow = flowmap::Flow::new(&flowmap::Topology::new("jot"), 16);
+        t.draw(|f| draw(f, ui, &flow)).unwrap();
         let buf = t.backend().buffer().clone();
         (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
     }
