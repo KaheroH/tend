@@ -7,6 +7,7 @@
 //! papers_dir = "/data/media/papers"  # where `tend act paper` saves PDFs
 //! # unpaywall_email = "…"            # Unpaywall requires one; unset skips it
 //! # igdb_file = "/run/secrets/tend-igdb"  # {"client_id", "client_secret"}; unset or missing: Wikidata only
+//! audible_region = "us"              # the Audible store `tend act audiobook` asks Audnexus about
 //! ```
 
 use std::path::PathBuf;
@@ -33,11 +34,14 @@ pub struct Config {
     /// IGDB credentials (a Twitch app's `client_id` and `client_secret`, as JSON) for
     /// `tend act game`. Unset, or a path that doesn't exist: games get Wikidata only.
     pub igdb_file: Option<PathBuf>,
+    /// Audible store region for Audnexus lookups (`us`, `uk`, `de`, `ca`, `au`, `fr`, `in`,
+    /// `it`, `jp`, `es`): ASINs and running times differ between stores.
+    pub audible_region: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { max_runs: 4, sync: Sync::Auto, papers_dir: "/data/media/papers".into(), unpaywall_email: None, igdb_file: None }
+        Self { max_runs: 4, sync: Sync::Auto, papers_dir: "/data/media/papers".into(), unpaywall_email: None, igdb_file: None, audible_region: "us".into() }
     }
 }
 
@@ -54,12 +58,12 @@ impl Config {
         let cfg = match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text).wrap_err_with(|| format!("parsing {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                tracing::info!("no config file: using defaults (max_runs 4, sync auto, papers in /data/media/papers, no Unpaywall)");
+                tracing::info!("no config file: using defaults (max_runs 4, sync auto, papers in /data/media/papers, no Unpaywall, Audible region us)");
                 Config::default()
             }
             Err(e) => return Err(e).wrap_err_with(|| format!("reading {}", path.display())),
         };
-        tracing::info!(max_runs = cfg.max_runs, sync = ?cfg.sync, papers_dir = %cfg.papers_dir.display(), unpaywall = cfg.unpaywall_email.is_some(), igdb = ?cfg.igdb_file, "config loaded");
+        tracing::info!(max_runs = cfg.max_runs, sync = ?cfg.sync, papers_dir = %cfg.papers_dir.display(), unpaywall = cfg.unpaywall_email.is_some(), igdb = ?cfg.igdb_file, audible_region = %cfg.audible_region, "config loaded");
         Ok(cfg)
     }
 }

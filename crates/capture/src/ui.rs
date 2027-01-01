@@ -443,7 +443,7 @@ fn press(rt: &tokio::runtime::Runtime, store: &mut Store, cfg: &Config, ui: &mut
                 Button::Finish | Button::Drop => ui.mode = Mode::Log(flow(LogKind::Finish { dropped: b == Button::Drop }, Step::Feelings)),
                 Button::Edit => {
                     let area = ui.types.area(&e);
-                    let values = media::fields(&area).iter().map(|f| (*f, e.get(f.name).unwrap_or("").to_string())).collect();
+                    let values = media::fields_for(&area, ui.types.split(&e)).iter().map(|f| (*f, e.get(f.name).unwrap_or("").to_string())).collect();
                     ui.mode = Mode::Edit(EditForm { entry: e.uuid, title: e.title().to_string(), values, focus: 0, offset: 0 });
                 }
                 Button::Promote | Button::Pause | Button::Resume | Button::Unmark | Button::Again | Button::Retry => {
@@ -1043,7 +1043,7 @@ fn draw_log(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], button
                 LogKind::Finish { dropped: true } => format!("{} (dropped{})", e.title(), lists::progress(&e, &ui.types).replace("  ", " at ")),
                 LogKind::Finish { dropped: false } => e.title().to_string(),
                 LogKind::Progress { split, .. } => match flow.logged.reached {
-                    Some(r) => format!("{} to {} {r}", e.title(), split.place()),
+                    Some(r) => format!("{} to {} {}", e.title(), split.place(), split.amount(r)),
                     None => e.title().to_string(),
                 },
             };

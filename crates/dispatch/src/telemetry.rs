@@ -67,8 +67,8 @@ pub fn init(mode: &str) -> Result<Telemetry> {
 
 /// tend's components, left to right in the direction data flows: Taskwarrior changes wake the
 /// watcher, the dispatcher decides what to run, runs start the apps' actions (and the built-in
-/// paper and book actions call their APIs), and results go back to Taskwarrior. Spans with a
-/// `peer` field (taskwarrior, each app, arxiv, crossref, unpaywall, openlibrary, the registry
+/// paper, book and audiobook actions call their APIs), and results go back to Taskwarrior. Spans with a
+/// `peer` field (taskwarrior, each app, arxiv, crossref, unpaywall, openlibrary, audnexus, the registry
 /// and theme files) land in Systems.
 pub fn topology() -> flowmap::Topology {
     flowmap::Topology::new("tend")
@@ -83,6 +83,7 @@ pub fn topology() -> flowmap::Topology {
         .node("run", "action runs", &["tend::run"])
         .node("paper", "papers", &["tend::act::paper"])
         .node("book", "books", &["tend::act::book"])
+        .node("audiobook", "audiobooks", &["tend::act::audiobook"])
         .column("Store")
         .node("taskw", "task CLI", &["tend::taskw"])
         .node("http", "HTTP", &["tend::act::http"])

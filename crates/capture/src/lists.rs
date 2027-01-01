@@ -297,12 +297,12 @@ pub fn detail(e: &Entry, types: &Types) -> Vec<Line<'static>> {
         out.push(Line::styled(badge, state_style(e.state())));
     }
     out.push(Line::default());
-    let area_fields = media::fields(&area);
+    let area_fields = media::fields_for(&area, types.split(e));
     let minutes = |k: &str, v: &str| match (k, whole(Some(v))) {
         (uda::PLAYED | uda::LENGTH, Some(m)) => format!("{v} ({})", tend::registry::minutes(m)),
         _ => v.to_string(),
     };
-    for f in area_fields {
+    for f in &area_fields {
         if let Some(v) = e.get(f.name) {
             out.push(Line::from(vec![label(f.label), Span::raw(minutes(f.name, v))]));
         }
@@ -404,6 +404,10 @@ pub fn reached_prompt(e: &Entry, split: Split) -> String {
         let of = total.map(|t| format!(" of ~{}", tend::registry::minutes(t))).unwrap_or_default();
         return format!("{}: {} played{of}. How long this time, and a note? `1h30m Beat the second boss`", e.title(), tend::registry::minutes(done));
     }
+    if split == Split::Listen {
+        let of = total.map(|t| format!(" of {}", tend::registry::minutes(t))).unwrap_or_default();
+        return format!("{}: you were at {}{of}. Where did you stop? `5h10m` or `5:10`, or with the time `5h10m 45m`", e.title(), split.amount(done));
+    }
     let of = total.map(|t| format!(" of {t}")).unwrap_or_default();
     format!("{}: you were on {} {done}{of}. Where did you stop? `230`, or with the time `230 45m`", e.title(), split.place())
 }
@@ -464,9 +468,8 @@ pub fn progress_writes(e: &Entry, split: Split, target: &Target, l: &Logged, now
         }
         info!(entry = %e.uuid, chunk = %c.uuid, to, done, moved = to > done, "finishing the earliest open chunk; progress only moves forward");
         let msg = match total {
-            Some(t) if to >= t => format!("{}: all {t} {} – Finish it when you're done", e.title(), split.noun()),
-            Some(t) => format!("{}: {}/{t} {}", e.title(), to.max(done), split.noun()),
-            None => format!("{}: {} {}", e.title(), to.max(done), split.noun()),
+            Some(t) if to >= t => format!("{}: {} – Finish it when you're done", e.title(), split.all(t)),
+            _ => format!("{}: {}", e.title(), split.of(to.max(done), total)),
         };
         return Ok((w, msg));
     }
@@ -527,6 +530,7 @@ pub fn progress_writes(e: &Entry, split: Split, target: &Target, l: &Logged, now
     let msg = match (split, total) {
         (Split::Time, t) => format!("{}: {} played{}{next}", e.title(), tend::registry::minutes(reached), t.map(|t| format!(" of ~{}", tend::registry::minutes(t))).unwrap_or_default()),
         _ if ended => format!("{}: the end – Finish it when you're done", e.title()),
+        (Split::Listen, t) => format!("{}: {}{next}", e.title(), split.of(reached, t)),
         (_, Some(t)) => format!("{}: {reached}/{t} {}{next}", e.title(), split.noun()),
         (_, None) => format!("{}: {} {reached}{next}", e.title(), split.place()),
     };
@@ -716,6 +720,13 @@ pub fn edit_writes(e: &Entry, title: &str, values: &[(media::Field, String)]) ->
     }
     for (f, v) in values {
         let v = v.trim();
+        // A minutes field takes `11h42m` or `11:42` too, and is stored as whole minutes.
+        let minutes = if f.minutes && !v.is_empty() {
+            Some(media::parse_length(v).ok_or_else(|| format!("{}: {v:?} isn't a time: `702`, `11h42m` or `11:42`", f.label))?.to_string())
+        } else {
+            None
+        };
+        let v = minutes.as_deref().unwrap_or(v);
         if f.count && !v.is_empty() && v.parse::<u32>().is_err() {
             return Err(format!("{}: {v:?} isn't a whole number", f.label));
         }
@@ -866,7 +877,7 @@ pub mod tests {
         assert_eq!(msg, "Retrying Dune (was failed)");
         assert!(matches!(&w[0], Write::Set { props, .. } if props[0] == ("tend_state".into(), None)));
 
-        let f = media::fields("reading");
+        let f = media::fields_for("reading", Some(Split::Pages));
         let vals: Vec<_> = f.iter().map(|f| (*f, b.get(f.name).unwrap_or("").to_string())).collect();
         assert_eq!(edit_writes(&b, "Dune", &vals).unwrap().1, "Nothing changed");
         let mut vals2 = vals.clone();
@@ -879,6 +890,17 @@ pub mod tests {
         vals2[2].1 = String::new();
         let (w, _) = edit_writes(&b, "Dune", &vals2).unwrap();
         assert!(matches!(&w[0], Write::Set { props, .. } if props.contains(&("page".into(), None))));
+
+        // An audiobook's length takes a time and is stored as minutes.
+        let a = entry(&[("description", "Project Hail Mary"), ("tend_type", "audiobook")]);
+        let f = media::fields_for("reading", Some(Split::Listen));
+        let mut vals: Vec<_> = f.iter().map(|f| (*f, String::new())).collect();
+        let at = f.iter().position(|f| f.name == "length").unwrap();
+        vals[at].1 = "16h10m".into();
+        let (w, _) = edit_writes(&a, "Project Hail Mary", &vals).unwrap();
+        assert_eq!(w, vec![Write::Set { uuid: a.uuid, props: vec![("length".into(), Some("970".into()))] }]);
+        vals[at].1 = "soon".into();
+        assert!(edit_writes(&a, "Project Hail Mary", &vals).unwrap_err().contains("isn't a time"));
     }
 
     fn child(title: &str, span: Option<(u32, u32)>, days: Option<&str>) -> Child {

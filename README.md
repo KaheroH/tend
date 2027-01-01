@@ -80,7 +80,7 @@ lookup = ["arrtui", "act", "lookup", "film"]   # fields only, for entries logged
 protocol = "json"             # json (default) or exit
 timeout = "2m"                # default 10m
 # timer = "…"                 # for on = "schedule": the timer that adds the tasks
-# split = "pages"             # pages, episodes or time: what forgelink's b splits what's left by
+# split = "pages"             # pages, episodes, time or listen: what forgelink's b splits what's left by
 
 [types."unlisted.attention"]
 app = "unlisted"
@@ -128,7 +128,8 @@ tend dispatch [--once] [--flow]   --once sweeps, waits for those runs and exits;
                                   --flow shows the data-flow view
 tend schedule <type> [--at WHEN]  WHEN in Taskwarrior syntax, default now
 tend registry
-tend act paper|book|game          the built-in actions
+tend act paper|book|audiobook|game
+                                  the built-in actions
 tend act game lookup              a game's details only, for ad hoc logging
 ```
 
@@ -140,6 +141,7 @@ sync = "auto"                      # auto (if this replica syncs), on, off
 papers_dir = "/data/media/papers"
 # unpaywall_email = "…"            # Unpaywall requires one; unset skips it
 # igdb_file = "/run/secrets/tend_igdb"   # {"client_id", "client_secret"} of a Twitch app; unset or missing skips IGDB
+# audible_region = "us"                  # the Audible store tend act audiobook asks Audnexus about
 ```
 
 ## Built-in actions
@@ -150,6 +152,10 @@ papers_dir = "/data/media/papers"
 
 `tend act game` looks the title up on Wikidata (video games only, `Hades (2020)` narrows it to a year) and sets `released`, `developer`, `genres` and `platforms`. The release year is the preferred-rank date, else the earliest that isn't early access. With `igdb_file` set it also asks IGDB, which adds `overview` and `length` (its normal time to beat, in minutes) and fills anything Wikidata lacked. Then it checks the local libraries: Steam's `appmanifest_*.acf` files in every library folder, and Heroic's Epic, GOG and Amazon caches under `~/.config/heroic/store_cache`. Installed is `ready`, and owned-but-not-installed or not owned is `wanted`, with the store and ID in `tend_ref`. It never buys, downloads or installs anything. The summary says when a source was skipped or failed, and why. `tend act game lookup` returns only the details.
 
+`tend act audiobook` asks Audnexus (https://api.audnex.us, a public mirror of Audible's catalogue) for the book by its ASIN, and sets `author`, `narrator`, `length` (the running time, in minutes), `released`, `genres` and `overview`, with `audible:<ASIN>` in `tend_ref`. Audnexus has no title search, so the ASIN comes from the entry's `asin` field, or else from its title: a bare ASIN (`B08G9PRS1K`), an Audible URL, or one beside the title. One taken from the title also renames the entry to Audible's title and moves the ASIN to `asin`. Nothing is downloaded. `audible_region` picks the store, since ASINs and running times differ between them.
+
+An audiobook's progress is its position (`split = "listen"`): a session gives where you stopped as a time (`5h10m`, `5:10` or `5:10:42`, with the time it took after it if you like), kept in `played` in minutes, and it ends at its `length`, as a book ends at its last page.
+
 Progress on a game is time (`split = "time"`): forgelink logs each session as a duration and a note (`1h30m Beat the second boss`) and adds it to `played`, in minutes.
 
 ## jot
@@ -159,7 +165,7 @@ Progress on a game is time (`split = "time"`): forgelink logs each session as a 
 Lists shows what forgelink's Lists pane does: every entry by type, in progress (`▸`, with the action's state), in progress with nothing logged yet (`▹`), paused (`‖`), then listed (`○`). Show done adds finished (`✓`) and dropped (`✗`) ones. Each row has its short progress (`p. 143/428`, `1995 · 170 min`, `5h/~20h`). A tap opens an entry: its type, area and phase, every field it has set, its open chunks and sessions, its overview and its notes. Tap the lower half to page down, the upper half to page up. The buttons are the ones its phase allows:
 
 ```
-Log      where you stopped (`230`, `230 45m`; for a game `1h30m Beat the second boss`),
+Log      where you stopped (`230`, `230 45m`; for an audiobook `5h10m`; for a game `1h30m Beat the second boss`),
          then feelings, then a note: finishes the open session (and puts the next on its
          next weekday after today), else the earliest chunk, else records a finished session
          of its own; the entry's page, episode or played moves up, never down. A listed

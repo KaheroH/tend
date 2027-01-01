@@ -48,7 +48,7 @@
 //! [types.boardgame]
 //! description = "a board game to play"
 //! area = "playing"
-//! split = "time"                      # optional: pages, episodes or time
+//! split = "time"                      # optional: pages, episodes, time or listen
 //! ```
 //!
 //! They join the registry as `on = "none"` types of app `tend`. A name the registry already
@@ -234,6 +234,9 @@ pub enum Split {
     /// Minutes played: a span `from..=to` covers `to - from + 1` minutes, so sessions, chunks
     /// and the Diary count time the way they count pages.
     Time,
+    /// An audiobook's position in minutes: like pages, a session gives where you stopped
+    /// (`5h10m`) and the entry ends at its length, but it's counted and shown as time.
+    Listen,
 }
 
 impl Split {
@@ -242,17 +245,18 @@ impl Split {
         match self {
             Split::Pages => (crate::uda::PAGE, crate::uda::PAGES_TOTAL),
             Split::Episodes => (crate::uda::EPISODE, crate::uda::EPISODES_TOTAL),
-            Split::Time => (crate::uda::PLAYED, crate::uda::LENGTH),
+            Split::Time | Split::Listen => (crate::uda::PLAYED, crate::uda::LENGTH),
         }
     }
 
     /// `pp. 101–200` or `ep. 4–6` (a single one is `p. 7`, `ep. 4`); for time, the minutes the
-    /// span covers (`1h30m`).
+    /// span covers (`1h30m`); for listening, the positions it runs between (`1h–2h30m`).
     pub fn span(self, from: u32, to: u32) -> String {
         let (one, many) = match self {
             Split::Pages => ("p.", "pp."),
             Split::Episodes => ("ep.", "ep."),
             Split::Time => return minutes(to.saturating_sub(from) + 1),
+            Split::Listen => return format!("{}–{}", position(from.saturating_sub(1)), position(to)),
         };
         if from == to { format!("{one} {from}") } else { format!("{many} {from}–{to}") }
     }
@@ -261,7 +265,7 @@ impl Split {
         match self {
             Split::Pages => "pages",
             Split::Episodes => "episodes",
-            Split::Time => "minutes",
+            Split::Time | Split::Listen => "minutes",
         }
     }
 
@@ -271,6 +275,7 @@ impl Split {
             Split::Pages => "Read",
             Split::Episodes => "Watch",
             Split::Time => "Play",
+            Split::Listen => "Listen to",
         }
     }
 
@@ -280,17 +285,49 @@ impl Split {
             Split::Pages => "page",
             Split::Episodes => "episode",
             Split::Time => "minute",
+            Split::Listen => "position",
         }
     }
 
-    /// The name `split` takes in the registry: `pages`, `episodes`, `time`.
+    /// The name `split` takes in the registry: `pages`, `episodes`, `time`, `listen`.
     pub fn as_str(self) -> &'static str {
         match self {
             Split::Pages => "pages",
             Split::Episodes => "episodes",
             Split::Time => "time",
+            Split::Listen => "listen",
         }
     }
+
+    /// Whether progress is minutes, typed and shown as `1h30m` rather than a bare number.
+    pub fn timed(self) -> bool {
+        matches!(self, Split::Time | Split::Listen)
+    }
+
+    /// A progress value as shown: `143`, or `5h10m` when it's minutes.
+    pub fn amount(self, n: u32) -> String {
+        if self.timed() { position(n) } else { n.to_string() }
+    }
+
+    /// Progress as a message gives it: `310/702 pages`, `310 pages`, or for minutes `5h10m/11h42m`.
+    pub fn of(self, n: u32, total: Option<u32>) -> String {
+        match (self.timed(), total) {
+            (true, Some(t)) => format!("{}/{}", self.amount(n), self.amount(t)),
+            (true, None) => self.amount(n),
+            (false, Some(t)) => format!("{n}/{t} {}", self.noun()),
+            (false, None) => format!("{n} {}", self.noun()),
+        }
+    }
+
+    /// The whole of it, when a chunk reaches the end: `all 604 pages`, `all 11h42m`.
+    pub fn all(self, total: u32) -> String {
+        if self.timed() { format!("all {}", self.amount(total)) } else { format!("all {total} {}", self.noun()) }
+    }
+}
+
+/// A place in minutes, `0` included: `0m`, `45m`, `5h10m`.
+pub fn position(m: u32) -> String {
+    if m == 0 { "0m".into() } else { minutes(m) }
 }
 
 /// `45m`, `1h`, `1h30m`.
@@ -603,6 +640,12 @@ on = "none"
         assert_eq!(Split::Time.span(91, 135), "45m");
         assert_eq!(Split::Time.span(1, 120), "2h");
         assert_eq!(Split::Time.fields(), ("played", "length"));
+        assert_eq!(Split::Listen.fields(), ("played", "length"));
+        assert_eq!(Split::Listen.span(61, 150), "1h–2h30m");
+        assert_eq!(Split::Listen.span(1, 45), "0m–45m");
+        assert_eq!((Split::Listen.amount(310), Split::Pages.amount(310)), ("5h10m".to_string(), "310".to_string()));
+        assert_eq!((Split::Listen.of(310, Some(702)), Split::Pages.of(310, Some(702))), ("5h10m/11h42m".to_string(), "310/702 pages".to_string()));
+        assert_eq!((Split::Listen.all(702), Split::Pages.all(604)), ("all 11h42m".to_string(), "all 604 pages".to_string()));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! tend: runs each task type's action when its task is promoted or its scheduled time comes, and
-//! holds the built-in actions for papers and books.
+//! holds the built-in actions for papers, books, audiobooks and games.
 
 mod act;
 mod config;
@@ -24,7 +24,8 @@ const USAGE: &str = "usage:
   tend schedule <type> [--at WHEN]  what a timer runs: add a task for <type>'s next run
                                     (WHEN in Taskwarrior syntax, default now)
   tend registry                     the apps and task types the registry declares
-  tend act paper|book|game          the built-in actions (task JSON on stdin, outcome on stdout)
+  tend act paper|book|audiobook|game
+                                    the built-in actions (task JSON on stdin, outcome on stdout)
   tend act game lookup              a game's details only: no library check";
 
 enum Cmd {
@@ -54,13 +55,13 @@ fn parse_cli() -> std::result::Result<Cmd, String> {
         }
         Some("registry") => Cmd::Registry,
         Some("act") => match args.get(1).map(String::as_str) {
-            Some(k @ ("paper" | "book")) => Cmd::Act(k.into()),
+            Some(k @ ("paper" | "book" | "audiobook")) => Cmd::Act(k.into()),
             Some("game") => match args.get(2).map(String::as_str) {
                 None => Cmd::Act("game".into()),
                 Some("lookup") => Cmd::Act("game-lookup".into()),
                 Some(other) => return Err(format!("act game takes only `lookup`, not {other:?}\n{USAGE}")),
             },
-            _ => return Err(format!("act needs paper, book or game\n{USAGE}")),
+            _ => return Err(format!("act needs paper, book, audiobook or game\n{USAGE}")),
         },
         _ => return Err(USAGE.into()),
     })
@@ -123,6 +124,7 @@ fn act_cmd(kind: &str) -> Result<()> {
         "paper" => act::paper::run(&task, &cfg),
         "game" => act::game::run(&task, cfg.igdb_file.as_deref(), false),
         "game-lookup" => act::game::run(&task, cfg.igdb_file.as_deref(), true),
+        "audiobook" => act::audiobook::run(&task, &cfg.audible_region),
         _ => act::book::run(&task),
     };
     tracing::info!(state = %outcome.state, summary = %outcome.summary, fields = outcome.fields.len(), "outcome");

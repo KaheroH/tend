@@ -1,6 +1,7 @@
-//! Built-in actions for the types no other app owns: papers, books and games. Each reads the task from
+//! Built-in actions for the types no other app owns: papers, books, audiobooks and games. Each reads the task from
 //! stdin and prints one outcome, like any other action.
 
+pub mod audiobook;
 pub mod book;
 pub mod game;
 pub mod http;

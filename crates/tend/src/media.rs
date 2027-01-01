@@ -1,9 +1,9 @@
 //! What a media entry carries and how progress on it is typed, shared by every app that logs
 //! it (forgelink on the desktop, jot on the phone):
 //!
-//! - [`fields`]: the UDAs each area holds, in display order, and [`progress`], the short line a
+//! - [`fields`] and [`fields_for`]: the UDAs each area holds, in display order, and [`progress`], the short line a
 //!   list row shows (`p. 143/428`, `1995 · 170 min`, `5h/~20h`).
-//! - [`parse_reached`], [`parse_played`], [`split_note`], [`parse_minutes`]: what a session's
+//! - [`parse_reached`], [`parse_played`], [`split_note`], [`parse_minutes`], [`parse_length`]: what a session's
 //!   prompts accept (`230 45m`, `1h30m Beat the second boss`, `45m The Fremen at last`).
 //! - [`days_from_text`], [`days_text`], [`chunk_days`]: open sessions' weekdays (`tend_days`).
 //! - [`infer_split`]: the progress unit when the registry isn't there to say.
@@ -14,30 +14,44 @@ use chrono::{Datelike, Duration, NaiveDate, Weekday};
 
 use crate::registry::Split;
 
-/// One field an area carries: its UDA name, a short label, and whether it's a whole number.
+/// One field an area carries: its UDA name, a short label, whether it's a whole number, and
+/// whether that number is minutes (typed and shown as `1h30m`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: &'static str,
     pub label: &'static str,
     pub count: bool,
+    pub minutes: bool,
 }
 
 const fn text(name: &'static str, label: &'static str) -> Field {
-    Field { name, label, count: false }
+    Field { name, label, count: false, minutes: false }
 }
 const fn count(name: &'static str, label: &'static str) -> Field {
-    Field { name, label, count: true }
+    Field { name, label, count: true, minutes: false }
+}
+const fn mins(name: &'static str, label: &'static str) -> Field {
+    Field { name, label, count: true, minutes: true }
 }
 
+/// Books and papers, then audiobooks' own: [`fields_for`] shows one set or the other.
 const READING: &[Field] = &[
     text("author", "author"),
+    text("narrator", "narrator"),
     count("pages_total", "pages"),
     count("page", "page"),
     count("words_total", "words"),
+    mins("length", "length"),
+    mins("played", "listened"),
     count("released", "released"),
     text("venue", "venue"),
     text("doi", "doi"),
+    text("asin", "asin"),
 ];
+/// Reading fields only a printed text has, hidden on an audiobook.
+const PRINT_ONLY: &[&str] = &["pages_total", "page", "words_total", "venue", "doi"];
+/// Reading fields only an audiobook has, hidden on a book or paper.
+const AUDIO_ONLY: &[&str] = &["narrator", "length", "played", "asin"];
 const WATCHING: &[Field] = &[
     count("released", "released"),
     count("runtime", "minutes"),
@@ -52,11 +66,22 @@ const PLAYING: &[Field] = &[
     count("released", "released"),
     text("genres", "genres"),
     text("platforms", "platforms"),
-    count("played", "played"),
-    count("length", "length"),
+    mins("played", "played"),
+    mins("length", "length"),
 ];
 
-/// The fields a media area carries, in editor and detail order. Empty for other areas.
+/// The fields an entry of `area` shows with this progress unit: reading splits into a book's
+/// (pages, words) and an audiobook's (`split = "listen"`: narrator, length, listened, ASIN).
+pub fn fields_for(area: &str, split: Option<Split>) -> Vec<Field> {
+    let hidden = match (area, split) {
+        ("reading", Some(Split::Listen)) => PRINT_ONLY,
+        ("reading", _) => AUDIO_ONLY,
+        _ => &[],
+    };
+    fields(area).iter().filter(|f| !hidden.contains(&f.name)).copied().collect()
+}
+
+/// Every field a media area can carry, in editor and detail order. Empty for other areas.
 pub fn fields(area: &str) -> &'static [Field] {
     match area {
         "reading" => READING,
@@ -80,6 +105,10 @@ pub fn progress(area: &str, get: impl Fn(&str) -> Option<String>) -> Option<Stri
         (!parts.is_empty()).then(|| parts.join(" · "))
     };
     match area {
+        // An audiobook: its position against its running time.
+        "reading" if n("length").is_some() => {
+            Some(format!("{}/{}", crate::registry::position(n("played").unwrap_or(0)), crate::registry::minutes(n("length")?)))
+        }
         "reading" => match (n("page"), n("pages_total")) {
             (None, None) => None,
             (Some(p), None) => Some(format!("p. {p}")),
@@ -109,6 +138,23 @@ pub fn infer_split(area: &str, has_episodes_total: bool) -> Option<Split> {
         "watching" if has_episodes_total => Some(Split::Episodes),
         _ => None,
     }
+}
+
+/// A value for a minutes field as typed: `702`, `45m`, `11h42m`, `11:42` or `11:42:10` (seconds
+/// dropped), as whole minutes.
+pub fn parse_length(word: &str) -> Option<u32> {
+    let w = word.trim();
+    if let Ok(n) = w.parse::<u32>() {
+        return Some(n);
+    }
+    if w.contains(':') {
+        let parts: Vec<u32> = w.split(':').map(|p| p.parse::<u32>().ok()).collect::<Option<_>>()?;
+        return match parts[..] {
+            [h, m] | [h, m, _] if m < 60 => Some(h * 60 + m),
+            _ => None,
+        };
+    }
+    parse_minutes(w)
 }
 
 /// `45m`, `1h`, `1h30m`, `90min`: minutes, for a session's time.
@@ -142,15 +188,20 @@ pub fn parse_reached(input: &str, done: u32, total: Option<u32>, split: Split) -
     }
     let mut words = input.split_whitespace();
     let place = split.place();
-    let first = words.next().ok_or_else(|| format!("Give the {place} you reached, and the time if you like: `230 45m`"))?;
-    let reached: u32 = first.parse().map_err(|_| format!("{first:?} isn't a {place} number"))?;
+    let example = if split == Split::Listen { "5h10m 45m" } else { "230 45m" };
+    let first = words.next().ok_or_else(|| format!("Give the {place} you reached, and the time if you like: `{example}`"))?;
+    let reached: u32 = if split == Split::Listen {
+        parse_length(first).ok_or_else(|| format!("{first:?} isn't a position: `5h10m` or `5:10`"))?
+    } else {
+        first.parse().map_err(|_| format!("{first:?} isn't a {place} number"))?
+    };
     if reached <= done {
-        return Err(format!("You were already at {place} {done}: give one past it"));
+        return Err(format!("You were already at {place} {}: give one past it", split.amount(done)));
     }
     if let Some(t) = total
         && reached > t
     {
-        return Err(format!("It ends at {place} {t}"));
+        return Err(format!("It ends at {place} {}", split.amount(t)));
     }
     let minutes = match words.next() {
         None => None,
@@ -248,6 +299,17 @@ mod tests {
     }
 
     #[test]
+    fn an_audiobook_session_gives_a_position_within_its_length() {
+        let l = Split::Listen;
+        assert_eq!(parse_reached("5h10m", 120, Some(702), l), Ok((310, None)));
+        assert_eq!(parse_reached("5:10:42 40m", 120, Some(702), l), Ok((310, Some(40))));
+        assert_eq!(parse_reached("1h", 120, Some(702), l), Err("You were already at position 2h: give one past it".into()));
+        assert_eq!(parse_reached("12h", 120, Some(702), l), Err("It ends at position 11h42m".into()));
+        assert_eq!((parse_length("702"), parse_length("11h42m"), parse_length("11:42")), (Some(702), Some(702), Some(702)));
+        assert_eq!((parse_length("11:75"), parse_length("soon")), (None, None));
+    }
+
+    #[test]
     fn a_game_session_is_a_time_and_a_note() {
         assert_eq!(parse_played("1h30m Beat the second boss", 200), Ok((290, 90, Some("Beat the second boss".into()))));
         assert_eq!(parse_played("45m", 0), Ok((45, 45, None)));
@@ -276,6 +338,11 @@ mod tests {
         assert_eq!(progress("watching", get(&[("released", "1995"), ("runtime", "170")])), Some("1995 · 170 min".into()));
         assert_eq!(progress("watching", get(&[("episodes_total", "10")])), Some("ep. 0/10".into()));
         assert_eq!(progress("playing", get(&[("played", "300"), ("length", "1200")])), Some("5h/~20h".into()));
+        assert_eq!(progress("reading", get(&[("length", "702")])), Some("0m/11h42m".into()));
+        assert_eq!(progress("reading", get(&[("played", "310"), ("length", "702"), ("pages_total", "400")])), Some("5h10m/11h42m".into()));
+        let names = |split| fields_for("reading", split).iter().map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(names(Some(Split::Listen)), ["author", "narrator", "length", "played", "released", "asin"]);
+        assert_eq!(names(Some(Split::Pages)), ["author", "pages_total", "page", "words_total", "released", "venue", "doi"]);
         assert_eq!(progress("listening", get(&[("artist", "Radiohead"), ("released", "1997")])), Some("Radiohead · 1997".into()));
         assert_eq!(progress("cooking", get(&[])), None);
         assert_eq!(infer_split("watching", false), None);

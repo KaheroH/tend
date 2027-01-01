@@ -69,10 +69,16 @@ pub const DOI: &str = "doi";
 pub const DEVELOPER: &str = "developer";
 /// Comma-separated platforms a game came out on, as the source names them.
 pub const PLATFORMS: &str = "platforms";
-/// Minutes played so far: a game's progress, the sum of its finished sessions.
+/// Minutes so far: a game's time played (the sum of its finished sessions), or an audiobook's
+/// position.
 pub const PLAYED: &str = "played";
-/// Minutes a game takes to finish (IGDB's time to beat, or set by hand): its progress total.
+/// Minutes in all: a game's time to beat (IGDB's, or set by hand), or an audiobook's running
+/// time (Audnexus's, or set by hand). The progress total for `split = "time"` and `"listen"`.
 pub const LENGTH: &str = "length";
+/// An audiobook's narrator or narrators, comma-separated.
+pub const NARRATOR: &str = "narrator";
+/// An audiobook's Audible ASIN (`B0C1234567`): what its lookup queries Audnexus with.
+pub const ASIN: &str = "asin";
 /// Comma-separated feelings logged on finishing a chunk or an entry, from forgelink's list.
 pub const FEELINGS: &str = "feelings";
 
@@ -116,6 +122,8 @@ pub const MEDIA: &[(&str, &str, &str)] = &[
     (PLATFORMS, "string", "Platforms"),
     (PLAYED, "numeric", "Played"),
     (LENGTH, "numeric", "Length"),
+    (NARRATOR, "string", "Narrator"),
+    (ASIN, "string", "ASIN"),
     (FEELINGS, "string", "Feelings"),
 ];
 

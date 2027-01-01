@@ -13,7 +13,7 @@ impl Http {
     pub fn new() -> Self {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(std::time::Duration::from_secs(60)))
-            .user_agent(concat!("tend/", env!("CARGO_PKG_VERSION"), " (personal paper, book and game lookup)"))
+            .user_agent(concat!("tend/", env!("CARGO_PKG_VERSION"), " (personal paper, book, audiobook and game lookup)"))
             .http_status_as_error(false)
             .build()
             .new_agent();
