@@ -166,6 +166,7 @@ Lists shows what forgelink's Lists pane does: every entry by type, in progress (
 
 ```
 Log      where you stopped (`230`, `230 45m`; for an audiobook `5h10m`; for a game `1h30m Beat the second boss`),
+         with `@ yesterday` (or a weekday, `dec 20`, `2026-12-20`) after it when it wasn't today,
          then feelings, then a note: finishes the open session (and puts the next on its
          next weekday after today), else the earliest chunk, else records a finished session
          of its own; the entry's page, episode or played moves up, never down. A listed
@@ -182,7 +183,13 @@ Retry    clears tend_state and tend_status, for the dispatcher to run it again
 Edit     the title and the area's fields; an empty field is removed
 ```
 
-These write what forgelink's `d`, `+`, `z`, `-`, `!` and `Y` write, so the Diary, Stats and the dispatcher read them the same way after htpc syncs. The dispatcher only acts once htpc's replica has the change.
+Log new, on Lists, is forgelink's `J` on something new: tap its type, type the title with `@` and a day if it wasn't today (`Heat (1995) @ dec 20`), then for a book, series, audiobook or game where it stopped (`120 40m`, `5h10m`, `1h30m`; empty when you finished it, `20h done` for a finished game), then feelings and a note. A finished one is completed on that day. One that stopped part-way stays open in Lists, at that page, episode, position or time, with the part as a finished session. Either way it's `tend_stage:logged`, so the dispatcher only runs its type's `lookup` and never its action, and it carries forgelink's tag so forgelink's Lists and Diary read it.
+
+The feelings offered are Cowen and Keltner's 27 categories (PNAS 2017) unless `feelings` in `jot.toml` sets others, laid out in as many columns as the screen fits.
+
+The Flow view works by tap too: tap a node, a log line or a trace entry to select it, tap it again to open it (the node's latest warning's trace, or the line's), and tap the footer's hints to press them. Back closes a trace, then the view.
+
+These write what forgelink's `d`, `J`, `+`, `z`, `-`, `!` and `Y` write, so the Diary, Stats and the dispatcher read them the same way after htpc syncs. The dispatcher only acts once htpc's replica has the change.
 
 The phone has no NixOS config, so jot reads `~/.config/tend/registry.toml` and `types.toml` (or `$TEND_REGISTRY`, `$TEND_TYPES`) only if you copy them over from a personal host. Without them, an entry's area comes from its project (`life.<area>.…`) and its unit from the area: pages for reading, time for playing, episodes for watching when it has `episodes_total`. Lists then says so on its first line, and Promote can't say whether the type's action runs.
 
@@ -202,7 +209,7 @@ server_url = "http://<sync-host>:10222"          # the taskchampion-sync-server
 client_id = "…"                                  # the same client ID as the other replicas
 encryption_secret_file = "~/.config/tend/jot-secret"
 # data_dir = "~/.local/share/jot"
-# feelings = ["moved", "tense"]                  # offered on finishing; default forgelink's 12
+# feelings = ["awe", "nostalgia"]               # offered on finishing; default Cowen and Keltner's 27
 ```
 
 The secret file holds the Taskwarrior sync encryption secret (from `secrets/taskwarrior.json` in the NixOS config). Make it mode 600. Until the config exists, changes stay on the phone and the status line says what's missing.

@@ -369,6 +369,9 @@ pub enum Write {
     Create { uuid: Uuid, props: Vec<(String, String)> },
     Annotate { uuid: Uuid, text: String },
     Done(Uuid),
+    /// Done, with its `end` at a moment other than now (logged for an earlier day), and its
+    /// note timestamped then too.
+    DoneAt { uuid: Uuid, at: DateTime<Utc>, note: Option<String> },
     Delete(Uuid),
 }
 
@@ -402,14 +405,14 @@ pub fn reached_prompt(e: &Entry, split: Split) -> String {
     let (done, total) = done_total(e, split);
     if split == Split::Time {
         let of = total.map(|t| format!(" of ~{}", tend::registry::minutes(t))).unwrap_or_default();
-        return format!("{}: {} played{of}. How long this time, and a note? `1h30m Beat the second boss`", e.title(), tend::registry::minutes(done));
+        return format!("{}: {} played{of}. How long this time, and a note? `1h30m Beat the second boss`, with `@ yesterday` after it for another day", e.title(), tend::registry::minutes(done));
     }
     if split == Split::Listen {
         let of = total.map(|t| format!(" of {}", tend::registry::minutes(t))).unwrap_or_default();
-        return format!("{}: you were at {}{of}. Where did you stop? `5h10m` or `5:10`, or with the time `5h10m 45m`", e.title(), split.amount(done));
+        return format!("{}: you were at {}{of}. Where did you stop? `5h10m` or `5:10`, or with the time `5h10m 45m`, and `@ yesterday` for another day", e.title(), split.amount(done));
     }
     let of = total.map(|t| format!(" of {t}")).unwrap_or_default();
-    format!("{}: you were on {} {done}{of}. Where did you stop? `230`, or with the time `230 45m`", e.title(), split.place())
+    format!("{}: you were on {} {done}{of}. Where did you stop? `230`, or with the time `230 45m`, and `@ yesterday` for another day", e.title(), split.place())
 }
 
 /// What a session or chunk logged: where it stopped (not for a chunk, whose span says), time,
@@ -420,6 +423,8 @@ pub struct Logged {
     pub minutes: Option<u32>,
     pub feelings: Vec<String>,
     pub note: Option<String>,
+    /// The day it happened, when not today (`230 40m @ yesterday`).
+    pub day: Option<chrono::NaiveDate>,
 }
 
 fn logged_props(l: &Logged) -> Vec<(String, String)> {
@@ -450,9 +455,15 @@ pub fn progress_writes(e: &Entry, split: Split, target: &Target, l: &Logged, now
     let (field, _) = split.fields();
     let (done, total) = done_total(e, split);
     let mut w = vec![];
-    let note = |uuid: Uuid, w: &mut Vec<Write>| {
-        if let Some(n) = l.note.clone().filter(|n| !n.trim().is_empty()) {
-            w.push(Write::Annotate { uuid, text: n });
+    let note = l.note.clone().filter(|n| !n.trim().is_empty());
+    // Finish a chunk or session with its note: now, or on the day it was logged for.
+    let close = |uuid: Uuid, w: &mut Vec<Write>| match l.day.filter(|d| *d != now.date_naive()) {
+        Some(day) => w.push(Write::DoneAt { uuid, at: tend::adhoc::moment(day, now.date_naive()), note: note.clone() }),
+        None => {
+            if let Some(n) = note.clone() {
+                w.push(Write::Annotate { uuid, text: n });
+            }
+            w.push(Write::Done(uuid));
         }
     };
     if let Target::Chunk(c) = target {
@@ -461,8 +472,7 @@ pub fn progress_writes(e: &Entry, split: Split, target: &Target, l: &Logged, now
         if !props.is_empty() {
             w.push(Write::Set { uuid: c.uuid, props: some(props) });
         }
-        note(c.uuid, &mut w);
-        w.push(Write::Done(c.uuid));
+        close(c.uuid, &mut w);
         if to > done {
             w.push(Write::Set { uuid: e.uuid, props: vec![(field.to_string(), Some(to.to_string()))] });
         }
@@ -487,8 +497,7 @@ pub fn progress_writes(e: &Entry, split: Split, target: &Target, l: &Logged, now
     match target {
         Target::Session(s) => {
             w.push(Write::Set { uuid: s.uuid, props: some(props) });
-            note(s.uuid, &mut w);
-            w.push(Write::Done(s.uuid));
+            close(s.uuid, &mut w);
             if !ended {
                 let days_text = s.days.clone().unwrap_or_else(|| "daily".into());
                 let days = media::days_from_text(&days_text);
@@ -519,14 +528,17 @@ pub fn progress_writes(e: &Entry, split: Split, target: &Target, l: &Logged, now
             // No session to follow: the entry's own tags.
             props.extend(e.tags().into_iter().map(|t| (t, String::new())));
             w.push(Write::Create { uuid, props });
-            note(uuid, &mut w);
-            w.push(Write::Done(uuid));
+            close(uuid, &mut w);
         }
         Target::Chunk(_) => unreachable!("handled above"),
     }
     w.push(Write::Set { uuid: e.uuid, props: vec![(field.to_string(), Some(reached.to_string()))] });
-    info!(entry = %e.uuid, from, reached, minutes = ?l.minutes, ended, next = ?next_day, session = matches!(target, Target::Session(_)), "logging a session: it covers from the one after the entry's last up to where it stopped");
+    info!(entry = %e.uuid, from, reached, minutes = ?l.minutes, day = ?l.day, ended, next = ?next_day, session = matches!(target, Target::Session(_)), "logging a session: it covers from the one after the entry's last up to where it stopped");
     let next = next_day.map(|d| format!(" – next session {}", d.format("%a %d"))).unwrap_or_default();
+    let next = match l.day.filter(|d| *d != now.date_naive()) {
+        Some(d) => format!(" on {}{next}", d.format("%a %d %b")),
+        None => next,
+    };
     let msg = match (split, total) {
         (Split::Time, t) => format!("{}: {} played{}{next}", e.title(), tend::registry::minutes(reached), t.map(|t| format!(" of ~{}", tend::registry::minutes(t))).unwrap_or_default()),
         _ if ended => format!("{}: the end – Finish it when you're done", e.title()),
@@ -707,6 +719,88 @@ pub fn retry_writes(e: &Entry, trace: &str) -> Result<(Vec<Write>, String), Stri
     Ok((vec![Write::Set { uuid: e.uuid, props }], format!("Retrying {} (was {was})", e.title())))
 }
 
+/// The types something new can be logged as: every registry type with an area, in name order.
+pub fn loggable(types: &Types) -> Vec<(String, String, Option<Split>)> {
+    types.reg.listable().map(|(n, t)| (n.clone(), t.area.clone().unwrap_or_default(), t.split)).collect()
+}
+
+/// What a new entry logged ad hoc got to: nothing (all of it, finished), or where a book,
+/// series, audiobook or game stopped, with the time it took.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NewLog {
+    pub ty: String,
+    pub area: String,
+    pub split: Option<Split>,
+    pub title: String,
+    pub day: chrono::NaiveDate,
+    /// Where it stopped: `None` is all of it, so the entry is finished.
+    pub reached: Option<u32>,
+    pub minutes: Option<u32>,
+    pub feelings: Vec<String>,
+    pub note: Option<String>,
+}
+
+/// forgelink's `J` on something new: an entry at `tend_stage:logged`, so the dispatcher runs its
+/// type's `lookup` and never its action. Finished, on `day`, with its feelings, time and note;
+/// or, when it stopped part-way, open at that page, episode, position or time played, with the
+/// part as a finished session under it. Tagged as forgelink's own, as forgelink's `J` tags it.
+pub fn new_writes(n: &NewLog, now: DateTime<Local>) -> Result<(Vec<Write>, String), String> {
+    let title = n.title.trim();
+    if title.is_empty() {
+        return Err("The title comes first".into());
+    }
+    let today = now.date_naive();
+    let at = tend::adhoc::moment(n.day, today);
+    let project = tend::project_for(&n.area, title);
+    let part = n.split.zip(n.reached);
+    let uuid = Uuid::new_v4();
+    let mut props = vec![
+        ("description".to_string(), title.to_string()),
+        ("project".to_string(), project.clone()),
+        (uda::TYPE.to_string(), n.ty.clone()),
+        (uda::STAGE.to_string(), Stage::Logged.to_string()),
+        ("entry".to_string(), at.timestamp().to_string()),
+        ("tag_forgelink".to_string(), String::new()),
+    ];
+    let logged = Logged { reached: None, minutes: n.minutes, feelings: n.feelings.clone(), note: None, day: None };
+    let note = n.note.clone().filter(|t| !t.trim().is_empty());
+    let mut w = vec![];
+    match part {
+        None => {
+            props.extend(logged_props(&logged));
+            w.push(Write::Create { uuid, props });
+            w.push(Write::DoneAt { uuid, at, note });
+        }
+        Some((split, r)) => {
+            props.push((split.fields().0.to_string(), r.to_string()));
+            w.push(Write::Create { uuid, props });
+            let session = Uuid::new_v4();
+            let mut s = vec![
+                ("description".to_string(), format!("{title}: {}", split.span(1, r))),
+                ("project".to_string(), project),
+                (PARENT.to_string(), format!("{TASK_URL}{uuid}")),
+                (uda::FROM.to_string(), "1".to_string()),
+                (uda::TO.to_string(), r.to_string()),
+                ("entry".to_string(), at.timestamp().to_string()),
+                ("tag_forgelink".to_string(), String::new()),
+            ];
+            s.extend(logged_props(&logged));
+            w.push(Write::Create { uuid: session, props: s });
+            w.push(Write::DoneAt { uuid: session, at, note });
+        }
+    }
+    info!(
+        ty = %n.ty, area = %n.area, day = %n.day, part = ?part.map(|p| p.1), minutes = ?n.minutes, feelings = n.feelings.len(),
+        "logging something new ad hoc: logged stage, so its type's lookup runs and never its action; finished unless it stopped part-way"
+    );
+    let when = if n.day == today { String::new() } else { format!(" on {}", n.day.format("%a %d %b")) };
+    let msg = match part {
+        Some((split, r)) => format!("Logged {title}: {}{when} – it's in Lists to carry on", split.span(1, r)),
+        None => format!("Logged {title}{when}"),
+    };
+    Ok((w, msg))
+}
+
 /// forgelink's `Y`, for the title and the area's fields: only what changed is written, an
 /// empty value removes the field, and counts must be whole numbers.
 pub fn edit_writes(e: &Entry, title: &str, values: &[(media::Field, String)]) -> Result<(Vec<Write>, String), String> {
@@ -793,7 +887,7 @@ pub mod tests {
     #[test]
     fn a_new_session_is_a_finished_child_and_moves_the_page() {
         let b = book();
-        let l = Logged { reached: Some(230), minutes: Some(45), feelings: vec!["moved".into()], note: Some("The Fremen".into()) };
+        let l = Logged { reached: Some(230), minutes: Some(45), feelings: vec!["moved".into()], note: Some("The Fremen".into()), day: None };
         let (w, msg) = progress_writes(&b, Split::Pages, &Target::New, &l, at(2026, 12, 27)).unwrap();
         assert_eq!(msg, "Dune: 230/604 pages");
         let Write::Create { uuid, props } = &w[0] else { panic!("{w:?}") };

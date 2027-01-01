@@ -19,7 +19,7 @@ use crate::lists::{Child, Entry, PARENT, TASK_URL, Write};
 /// client_id = "…"                          # the same client ID as the other replicas
 /// encryption_secret_file = "~/.config/tend/jot-secret"   # mode 600, the sync secret
 /// # data_dir = "~/.local/share/jot"
-/// # feelings = ["moved", "tense"]                # offered on finishing; default forgelink's 12
+/// # feelings = ["awe", "nostalgia"]             # offered on finishing; default Cowen and Keltner's 27
 /// ```
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,11 +221,33 @@ impl Store {
                     task(&mut self.replica, &mut tasks, uuid).await?.add_annotation(Annotation { entry: chrono::Utc::now(), description: text }, &mut ops)?;
                 }
                 Write::Done(uuid) => task(&mut self.replica, &mut tasks, uuid).await?.done(&mut ops)?,
+                Write::DoneAt { uuid, at, note } => {
+                    let t = task(&mut self.replica, &mut tasks, uuid).await?;
+                    if let Some(text) = note {
+                        t.add_annotation(Annotation { entry: at, description: text }, &mut ops)?;
+                    }
+                    t.done(&mut ops)?;
+                    // done() ends it now; it happened on the day it was logged for.
+                    t.set_value("end", Some(at.timestamp().to_string()), &mut ops)?;
+                    tracing::debug!(%uuid, %at, "done, back-dated");
+                }
                 Write::Delete(uuid) => task(&mut self.replica, &mut tasks, uuid).await?.set_status(Status::Deleted, &mut ops)?,
             }
         }
         self.replica.commit_operations(ops).await?;
         Ok(())
+    }
+
+    /// The `end` (epoch seconds) of the finished session or chunk under `parent`, for tests.
+    #[cfg(test)]
+    pub async fn replica_task_ended(&mut self, parent: uuid::Uuid) -> Result<i64> {
+        let key = format!("{}{parent}", crate::lists::TASK_URL);
+        let all: Vec<Task> = self.replica.all_tasks().await?.into_values().collect();
+        let t = all
+            .iter()
+            .find(|t| t.get_status() == Status::Completed && t.get_value(crate::lists::PARENT) == Some(key.as_str()))
+            .ok_or_else(|| color_eyre::eyre::eyre!("no finished child"))?;
+        Ok(t.get_value("end").and_then(|e| e.parse().ok()).unwrap_or_default())
     }
 
     /// Changes made here that the server hasn't seen.
@@ -283,7 +305,7 @@ mod tests {
         let target = lists::target(e);
         assert!(matches!(&target, Target::Session(c) if c.uuid == session));
 
-        let l = Logged { reached: Some(200), minutes: Some(30), feelings: vec!["curious".into()], note: Some("Arrakis".into()) };
+        let l = Logged { reached: Some(200), minutes: Some(30), feelings: vec!["curious".into()], note: Some("Arrakis".into()), day: None };
         let (w, _) = lists::progress_writes(e, Split::Pages, &target, &l, chrono::Local::now()).unwrap();
         s.apply(w).await.unwrap();
         let done = s.replica.get_task(session).await.unwrap().unwrap();

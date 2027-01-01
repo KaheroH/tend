@@ -92,9 +92,38 @@ pub fn fields(area: &str) -> &'static [Field] {
     }
 }
 
-/// The feelings offered on finishing a chunk or an entry, when nothing configures others.
-pub const DEFAULT_FEELINGS: &[&str] =
-    &["moved", "joyful", "comforted", "inspired", "curious", "amused", "tense", "unsettled", "melancholy", "angry", "bored", "drained"];
+/// The feelings offered on finishing a chunk or an entry, when nothing configures others: the
+/// 27 categories of Cowen and Keltner, "Self-report captures 27 distinct categories of emotion
+/// bridged by continuous gradients" (PNAS 114(38), 2017), in their order, lowercased.
+pub const DEFAULT_FEELINGS: &[&str] = &[
+    "admiration",
+    "adoration",
+    "aesthetic appreciation",
+    "amusement",
+    "anger",
+    "anxiety",
+    "awe",
+    "awkwardness",
+    "boredom",
+    "calmness",
+    "confusion",
+    "craving",
+    "disgust",
+    "empathic pain",
+    "entrancement",
+    "excitement",
+    "fear",
+    "horror",
+    "interest",
+    "joy",
+    "nostalgia",
+    "relief",
+    "romance",
+    "sadness",
+    "satisfaction",
+    "sexual desire",
+    "surprise",
+];
 
 /// The short line a list row shows for an entry of `area`, from `get` (a field's value as
 /// stored): `p. 143/428`, `ep. 3/10`, `1995 · 170 min`, `Radiohead · 1997`, `5h/~20h`.

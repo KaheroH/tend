@@ -11,6 +11,11 @@
 //! - Log: where you stopped, then feelings, then a note, as forgelink's `d` asks them. Finishing
 //!   asks feelings and a note, with a button to flip between finished and dropped.
 //! - Edit: the title and the area's fields, one per row.
+//! - Log new: forgelink's `J` on something new. The type, then the title with a day after `@` if
+//!   it wasn't today, then where it stopped (empty when finished), then feelings and a note.
+//!
+//! The Flow view takes taps too: flowmap's [`flowmap::FlowView::handle_mouse`], with its footer's
+//! Back closing it.
 //!
 //! Everything is a tap (Termux sends touches as mouse events), and text comes from the on-screen
 //! keyboard. Taps hit-test against the rectangles drawn last frame. With a keyboard, n/e (or the
@@ -62,6 +67,8 @@ enum Button {
     Cancel,
     ShowDone,
     HideDone,
+    /// Lists: log something new, watched, read, heard or played ad hoc.
+    LogNew,
     /// In the finish flow: record it as dropped instead, or as finished instead.
     AsDropped,
     AsFinished,
@@ -91,6 +98,7 @@ impl Button {
             Button::Again if confirming => "Again?",
             Button::Again => "Again",
             Button::ShowDone => "Show done",
+            Button::LogNew => "Log new",
             Button::HideDone => "Hide done",
             Button::AsDropped => "As dropped",
             Button::AsFinished => "As finished",
@@ -103,7 +111,7 @@ impl Button {
 
     fn color(self) -> Color {
         match self {
-            Button::Save | Button::Next | Button::Log | Button::Resume => palette::tui::ok(),
+            Button::Save | Button::Next | Button::Log | Button::LogNew | Button::Resume => palette::tui::ok(),
             Button::Delete | Button::Drop => palette::tui::error(),
             Button::Promote | Button::Finish | Button::Again => palette::tui::accent(),
             Button::Pause | Button::Unmark => palette::tui::warn(),
@@ -126,6 +134,8 @@ enum Tap {
     Entry(uuid::Uuid),
     Feeling(usize),
     Field(usize),
+    /// Log new's type choices.
+    Type(usize),
     /// A tap on the detail's upper or lower half pages it up or down.
     Page(i16),
 }
@@ -180,12 +190,37 @@ struct EditForm {
     offset: usize,
 }
 
+/// Log new's steps, in order; where-it-stopped only for a type that counts something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewStep {
+    Type,
+    Title,
+    Reached,
+    Feelings,
+    Note,
+}
+
+#[derive(Clone, Debug)]
+struct NewFlow {
+    step: NewStep,
+    /// (type, area, unit) for each type that can be logged.
+    choices: Vec<(String, String, Option<Split>)>,
+    pick: usize,
+    pick_offset: usize,
+    log: lists::NewLog,
+    input: String,
+    picked: Vec<bool>,
+    cursor: usize,
+    offset: usize,
+}
+
 enum Mode {
     Inbox,
     Lists,
     Detail(uuid::Uuid),
     Log(LogFlow),
     Edit(EditForm),
+    New(NewFlow),
 }
 
 struct Ui {
@@ -244,6 +279,7 @@ impl Ui {
             Mode::Inbox => Some(&mut self.input),
             Mode::Log(f) if f.step != Step::Feelings => Some(&mut f.input),
             Mode::Edit(f) => Some(if f.focus == 0 { &mut f.title } else { &mut f.values[f.focus - 1].1 }),
+            Mode::New(f) if matches!(f.step, NewStep::Title | NewStep::Reached | NewStep::Note) => Some(&mut f.input),
             _ => None,
         }
     }
@@ -257,7 +293,7 @@ impl Ui {
                 }
                 b
             }
-            Mode::Lists => vec![Button::Inbox, if self.show_done { Button::HideDone } else { Button::ShowDone }, Button::Sync, Button::Flow, Button::Quit],
+            Mode::Lists => vec![Button::Inbox, Button::LogNew, if self.show_done { Button::HideDone } else { Button::ShowDone }, Button::Sync, Button::Flow, Button::Quit],
             Mode::Detail(u) => {
                 let mut b = vec![Button::Back];
                 if let Some(e) = self.entry(*u) {
@@ -287,6 +323,7 @@ impl Ui {
                 b
             }
             Mode::Edit(_) => vec![Button::Save, Button::Cancel],
+            Mode::New(f) => vec![if f.step == NewStep::Note { Button::Save } else { Button::Next }, Button::Cancel],
         }
     }
 }
@@ -329,8 +366,8 @@ pub fn run(cfg: Config, flow: flowmap::Flow) -> Result<()> {
             if ui.flow_open {
                 match ev {
                     Event::Key(k) if k.kind == KeyEventKind::Press && !view.handle_key(k) => ui.flow_open = false,
-                    // Any tap closes the flow view: there's no Esc on a phone keyboard.
-                    Event::Mouse(m) if matches!(m.kind, MouseEventKind::Down(_)) => ui.flow_open = false,
+                    // Taps drive the view; its footer's Back, with nothing left to back out of, closes it.
+                    Event::Mouse(m) if !view.handle_mouse(m) => ui.flow_open = false,
                     _ => {}
                 }
                 continue;
@@ -417,6 +454,23 @@ fn press(rt: &tokio::runtime::Runtime, store: &mut Store, cfg: &Config, ui: &mut
                 Err(e) => ui.message = format!("Not deleted: {e}"),
             }
         }
+        (Mode::Lists, Button::LogNew) => {
+            let choices = lists::loggable(&ui.types);
+            if choices.is_empty() {
+                tracing::info!(registry = ui.types.error.is_none(), "log new: no registry type has an area, so there's nothing to log as");
+                ui.message = match &ui.types.error {
+                    Some(_) => "Log new needs the registry: copy registry.toml to ~/.config/tend".into(),
+                    None => "No type in the registry has an area to log into".into(),
+                };
+                return Pressed::Nothing;
+            }
+            tracing::debug!(choices = choices.len(), "log new opened");
+            let log = lists::NewLog { day: chrono::Local::now().date_naive(), ..Default::default() };
+            let picked = vec![false; ui.types.feelings.len()];
+            ui.mode = Mode::New(NewFlow { step: NewStep::Type, choices, pick: 0, pick_offset: 0, log, input: String::new(), picked, cursor: 0, offset: 0 });
+        }
+        (Mode::New(_), Button::Cancel) => ui.mode = Mode::Lists,
+        (Mode::New(_), Button::Next | Button::Save) => return new_step(rt, store, ui),
         (Mode::Lists, b @ (Button::ShowDone | Button::HideDone)) => {
             ui.show_done = b == Button::ShowDone;
             tracing::debug!(show_done = ui.show_done, "lists: finished and dropped entries toggled");
@@ -502,13 +556,21 @@ fn log_step(rt: &tokio::runtime::Runtime, store: &mut Store, ui: &mut Ui) -> Pre
         Step::Reached => {
             let LogKind::Progress { split, .. } = f.kind else { return Pressed::Nothing };
             let (done, total) = lists::done_total(&e, split);
-            let parsed = if split == Split::Time {
-                media::parse_played(&f.input, done).map(|(r, m, n)| (r, Some(m), n))
-            } else {
-                media::parse_reached(&f.input, done, total, split).map(|(r, m)| (r, m, None))
-            };
+            let today = chrono::Local::now().date_naive();
+            let parsed = tend::adhoc::split_day(&f.input, today).and_then(|(rest, day)| {
+                let p = if split == Split::Time {
+                    media::parse_played(&rest, done).map(|(r, m, n)| (r, Some(m), n))
+                } else {
+                    media::parse_reached(&rest, done, total, split).map(|(r, m)| (r, m, None))
+                };
+                p.map(|p| (p, day))
+            });
             match parsed {
-                Ok((reached, minutes, note)) => {
+                Ok(((reached, minutes, note), day)) => {
+                    if day != today {
+                        tracing::info!(%day, "logged for an earlier day: the session ends then");
+                    }
+                    f.logged.day = Some(day);
                     f.logged.reached = Some(reached);
                     f.logged.minutes = minutes;
                     f.logged.note = note;
@@ -542,6 +604,64 @@ fn log_step(rt: &tokio::runtime::Runtime, store: &mut Store, ui: &mut Ui) -> Pre
             finish_log(rt, store, ui, e)
         }
     }
+}
+
+/// Next on Log new: the type, the title and day, where it stopped, feelings, then the note and
+/// the write.
+fn new_step(rt: &tokio::runtime::Runtime, store: &mut Store, ui: &mut Ui) -> Pressed {
+    let Mode::New(f) = &mut ui.mode else { return Pressed::Nothing };
+    ui.message.clear();
+    match f.step {
+        NewStep::Type => {
+            let Some((ty, area, split)) = f.choices.get(f.pick).cloned() else { return Pressed::Nothing };
+            tracing::debug!(%ty, %area, split = split.map(|s| s.as_str()), "log new: type chosen");
+            f.log.ty = ty;
+            f.log.area = area;
+            f.log.split = split;
+            f.step = NewStep::Title;
+        }
+        NewStep::Title => match tend::adhoc::split_day(&f.input, chrono::Local::now().date_naive()) {
+            Ok((title, _)) if title.is_empty() => ui.message = "The title comes first".into(),
+            Ok((title, day)) => {
+                f.log.title = title;
+                f.log.day = day;
+                f.input.clear();
+                // A film or album is all of it; only a type that counts something asks how far.
+                f.step = if f.log.split.is_some() { NewStep::Reached } else { NewStep::Feelings };
+            }
+            Err(e) => ui.message = e,
+        },
+        NewStep::Reached => {
+            let parsed = match f.log.split {
+                Some(Split::Time) => tend::adhoc::parse_new_played(&f.input),
+                Some(Split::Listen) => tend::adhoc::parse_new_listened(&f.input),
+                _ => tend::adhoc::parse_new_reached(&f.input),
+            };
+            match parsed {
+                Ok((reached, minutes)) => {
+                    f.log.reached = reached;
+                    f.log.minutes = minutes;
+                    f.input.clear();
+                    f.step = NewStep::Feelings;
+                }
+                Err(e) => ui.message = e,
+            }
+        }
+        NewStep::Feelings => {
+            f.log.feelings = ui.types.feelings.iter().zip(&f.picked).filter(|(_, p)| **p).map(|(n, _)| n.clone()).collect();
+            f.step = NewStep::Note;
+        }
+        NewStep::Note => {
+            let mut log = f.log.clone();
+            log.note = Some(std::mem::take(&mut f.input)).filter(|t| !t.trim().is_empty());
+            let trace = new_trace();
+            let span = tracing::info_span!("action", %trace, action = "log_new", ty = %log.ty);
+            let _g = span.enter();
+            let plan = lists::new_writes(&log, chrono::Local::now());
+            return commit(rt, store, ui, plan, Mode::Lists);
+        }
+    }
+    Pressed::Nothing
 }
 
 fn finish_log(rt: &tokio::runtime::Runtime, store: &mut Store, ui: &mut Ui, e: Entry) -> Pressed {
@@ -652,6 +772,14 @@ fn key(ui: &mut Ui, k: KeyEvent) -> Option<Button> {
             None
         }
         (Mode::Lists, KeyCode::Char('q')) => Some(Button::Quit),
+        (Mode::New(f), KeyCode::Char(' ')) if f.step == NewStep::Feelings => {
+            if let Some(p) = f.picked.get_mut(f.cursor) {
+                *p = !*p;
+            }
+            None
+        }
+        (Mode::New(_), KeyCode::Enter | KeyCode::Char('i')) => primary,
+        (Mode::New(_), KeyCode::Esc | KeyCode::Char('h')) => Some(Button::Cancel),
         (Mode::Log(f), KeyCode::Char(' ')) => {
             if let Some(p) = f.picked.get_mut(f.cursor) {
                 *p = !*p;
@@ -724,6 +852,11 @@ fn move_by(ui: &mut Ui, delta: isize) -> Option<Button> {
         Mode::Detail(_) => ui.detail_scroll = ui.detail_scroll.saturating_add_signed(delta as i16),
         Mode::Log(f) => f.cursor = step(f.cursor, f.picked.len()),
         Mode::Edit(f) => f.focus = step(f.focus, f.values.len() + 1),
+        Mode::New(f) => match f.step {
+            NewStep::Type => f.pick = step(f.pick, f.choices.len()),
+            NewStep::Feelings => f.cursor = step(f.cursor, f.picked.len()),
+            _ => {}
+        },
     }
     None
 }
@@ -802,11 +935,21 @@ fn tap(ui: &mut Ui, x: u16, y: u16) -> Option<Button> {
         }
         Tap::Entry(u) => open(ui, u),
         Tap::Feeling(i) => {
-            if let Mode::Log(f) = &mut ui.mode {
-                f.cursor = i;
-                if let Some(p) = f.picked.get_mut(i) {
-                    *p = !*p;
-                }
+            let (cursor, picked) = match &mut ui.mode {
+                Mode::Log(f) => (&mut f.cursor, &mut f.picked),
+                Mode::New(f) => (&mut f.cursor, &mut f.picked),
+                _ => return None,
+            };
+            *cursor = i;
+            if let Some(p) = picked.get_mut(i) {
+                *p = !*p;
+            }
+        }
+        // One tap picks the type and moves on.
+        Tap::Type(i) => {
+            if let Mode::New(f) = &mut ui.mode {
+                f.pick = i;
+                return Some(Button::Next);
             }
         }
         Tap::Field(i) => {
@@ -838,7 +981,9 @@ fn button_rows(width: u16, buttons: &[Button], confirm: Option<Button>) -> Vec<V
 fn draw_buttons(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>]) {
     let bands = Layout::vertical(rows.iter().map(|_| Constraint::Length(3))).split(area);
     for (row, band) in rows.iter().zip(bands.iter()) {
-        let cols = Layout::horizontal(row.iter().map(|_| Constraint::Ratio(1, row.len() as u32))).split(*band);
+        // Each button as wide as its label needs, the row's spare width shared out in proportion,
+        // so a long label isn't clipped when its neighbours are short.
+        let cols = Layout::horizontal(row.iter().map(|b| Constraint::Fill(b.label(ui.confirm == Some(*b)).chars().count() as u16 + 4))).split(*band);
         for (b, rect) in row.iter().zip(cols.iter()) {
             let color = b.color();
             f.render_widget(
@@ -870,6 +1015,7 @@ fn draw(f: &mut Frame, ui: &mut Ui, flow: &flowmap::Flow) {
         Mode::Log(l) if matches!(l.kind, LogKind::Finish { .. }) => "Finish",
         Mode::Log(_) => "Log",
         Mode::Edit(_) => "Edit",
+        Mode::New(_) => "Log new",
     };
     let status = match &ui.sync {
         SyncState::Never => "not synced yet".to_string(),
@@ -920,6 +1066,7 @@ fn draw(f: &mut Frame, ui: &mut Ui, flow: &flowmap::Flow) {
             draw_buttons(f, ui, buttons_a, &rows);
             draw_edit(f, ui, form_a);
         }
+        Mode::New(_) => draw_new(f, ui, body_a, &rows, buttons_h),
     }
     // The last action's message, else a recent warning or error, else nothing to say.
     let foot = match flow.latest_problem(std::time::Duration::from_secs(chrome::PROBLEM_SECS)) {
@@ -1004,41 +1151,11 @@ fn draw_log(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], button
                 (LogKind::Progress { .. }, _) => format!("{}: a note on this session, if you like", e.title()),
                 (LogKind::Finish { .. }, _) => format!("{}: a closing note or review, if you like", e.title()),
             };
-            // As tall as the wrapped prompt and input, so the buttons sit right under them.
-            let width = usize::from(area.width.saturating_sub(2).max(1));
-            let lines_of = |s: &str| (s.chars().count() / width + 1) as u16;
-            let prompt_h = (lines_of(&prompt) + 1 + lines_of(&flow.input) + 2).min(area.height.saturating_sub(buttons_h));
-            let [prompt_a, buttons_a, _] = Layout::vertical([Constraint::Length(prompt_h), Constraint::Length(buttons_h), Constraint::Min(0)]).areas(area);
-            f.render_widget(
-                Paragraph::new(vec![Line::styled(prompt, dim()), Line::default(), Line::raw(format!("{}▏", flow.input))])
-                    .wrap(Wrap { trim: false })
-                    .block(chrome::block(" Log ", true)),
-                prompt_a,
-            );
-            draw_buttons(f, ui, buttons_a, rows);
+            draw_prompt(f, ui, area, rows, &prompt, &flow.input, " Log ");
         }
         Step::Feelings => {
             let [buttons_a, list_a] = Layout::vertical([Constraint::Length(buttons_h), Constraint::Min(3)]).areas(area);
             draw_buttons(f, ui, buttons_a, rows);
-            let inner = list_a.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
-            let height = usize::from(inner.height);
-            let offset = flowmap::scroll::offset(flow.offset, flow.cursor, flow.picked.len(), height);
-            if let Mode::Log(f) = &mut ui.mode {
-                f.offset = offset;
-            }
-            let mut lines = vec![];
-            for (y, (i, name)) in ui.types.feelings.iter().enumerate().skip(offset).take(height).enumerate() {
-                let on = flow.picked.get(i).copied().unwrap_or(false);
-                let mut l = Line::from(vec![
-                    Span::styled(if on { "[x] " } else { "[ ] " }, Style::new().fg(if on { palette::tui::ok() } else { palette::tui::muted() })),
-                    Span::raw(name.clone()),
-                ]);
-                if i == flow.cursor {
-                    l = l.patch_style(chrome::selected(true));
-                }
-                lines.push(l);
-                ui.taps.push((Rect { y: inner.y + y as u16, height: 1, ..inner }, Tap::Feeling(i)));
-            }
             let what = match &flow.kind {
                 LogKind::Finish { dropped: true } => format!("{} (dropped{})", e.title(), lists::progress(&e, &ui.types).replace("  ", " at ")),
                 LogKind::Finish { dropped: false } => e.title().to_string(),
@@ -1047,9 +1164,117 @@ fn draw_log(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], button
                     None => e.title().to_string(),
                 },
             };
-            f.render_widget(Paragraph::new(lines).block(chrome::block(format!(" {what}: how did it feel? "), false)), list_a);
+            let offset = draw_feelings(f, ui, list_a, &flow.picked, flow.cursor, flow.offset, &what);
+            if let Mode::Log(f) = &mut ui.mode {
+                f.offset = offset;
+            }
         }
     }
+}
+
+/// The feelings as a checklist in as many columns as fit, read down each column, so all of
+/// Cowen and Keltner's 27 fit a phone screen without scrolling. Returns the row offset kept.
+fn draw_feelings(f: &mut Frame, ui: &mut Ui, area: Rect, picked: &[bool], cursor: usize, offset: usize, what: &str) -> usize {
+    let inner = area.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
+    let names = ui.types.feelings.clone();
+    let width = names.iter().map(|n| n.chars().count()).max().unwrap_or(1) as u16 + 6;
+    let cols = (inner.width / width.max(1)).max(1) as usize;
+    let rows = names.len().div_ceil(cols).max(1);
+    let height = usize::from(inner.height);
+    let offset = flowmap::scroll::offset(offset, cursor % rows, rows, height);
+    let col_w = inner.width / cols as u16;
+    let mut lines: Vec<Vec<Span>> = vec![vec![]; rows.saturating_sub(offset).min(height)];
+    for (i, name) in names.iter().enumerate() {
+        let (col, row) = (i / rows, i % rows);
+        if row < offset || row >= offset + height {
+            continue;
+        }
+        let on = picked.get(i).copied().unwrap_or(false);
+        let mut text = vec![
+            Span::styled(if on { "[x] " } else { "[ ] " }, Style::new().fg(if on { palette::tui::ok() } else { palette::tui::muted() })),
+            Span::raw(format!("{name:<w$}", w = usize::from(col_w).saturating_sub(4))),
+        ];
+        if i == cursor {
+            text = text.into_iter().map(|s| s.patch_style(chrome::selected(true))).collect();
+        }
+        let y = row - offset;
+        lines[y].extend(text);
+        ui.taps.push((Rect { x: inner.x + col as u16 * col_w, y: inner.y + y as u16, width: col_w, height: 1 }, Tap::Feeling(i)));
+    }
+    let lines: Vec<Line> = lines.into_iter().map(Line::from).collect();
+    f.render_widget(Paragraph::new(lines).block(chrome::block(format!(" {what}: how did it feel? "), false)), area);
+    offset
+}
+
+/// Log new: the type list, a text step, or the feelings.
+fn draw_new(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], buttons_h: u16) {
+    let Mode::New(flow) = &ui.mode else { return };
+    let flow = flow.clone();
+    match flow.step {
+        NewStep::Type => {
+            let [buttons_a, list_a] = Layout::vertical([Constraint::Length(buttons_h), Constraint::Min(3)]).areas(area);
+            draw_buttons(f, ui, buttons_a, rows);
+            let inner = list_a.inner(ratatui::layout::Margin { horizontal: 1, vertical: 1 });
+            let height = usize::from(inner.height);
+            let offset = flowmap::scroll::offset(flow.pick_offset, flow.pick, flow.choices.len(), height);
+            let mut lines = vec![];
+            for (y, (i, (ty, area, _))) in flow.choices.iter().enumerate().skip(offset).take(height).enumerate() {
+                let mut l = Line::from(vec![Span::raw(format!("{ty:<12} ")), Span::styled(area.clone(), dim())]);
+                if i == flow.pick {
+                    l = l.patch_style(chrome::selected(true));
+                }
+                lines.push(l);
+                ui.taps.push((Rect { y: inner.y + y as u16, height: 1, ..inner }, Tap::Type(i)));
+            }
+            if let Mode::New(f) = &mut ui.mode {
+                f.pick_offset = offset;
+            }
+            f.render_widget(Paragraph::new(lines).block(chrome::block(" What was it? Tap its type ", false)), list_a);
+        }
+        NewStep::Feelings => {
+            let [buttons_a, list_a] = Layout::vertical([Constraint::Length(buttons_h), Constraint::Min(3)]).areas(area);
+            draw_buttons(f, ui, buttons_a, rows);
+            let what = match flow.log.split.zip(flow.log.reached) {
+                Some((split, r)) => format!("{} to {} {}", flow.log.title, split.place(), split.amount(r)),
+                None => flow.log.title.clone(),
+            };
+            let offset = draw_feelings(f, ui, list_a, &flow.picked, flow.cursor, flow.offset, &what);
+            if let Mode::New(f) = &mut ui.mode {
+                f.offset = offset;
+            }
+        }
+        NewStep::Title | NewStep::Reached | NewStep::Note => {
+            let l = &flow.log;
+            let prompt = match flow.step {
+                NewStep::Title => format!("The {}'s title, and `@` a day if it wasn't today: `Heat (1995) @ dec 20`", l.ty),
+                NewStep::Reached => match l.split {
+                    Some(Split::Time) => format!("{}: the time played so far (`1h30m`), `20h done` if you finished, or empty", l.title),
+                    Some(Split::Listen) => format!("{}: the position you stopped at (`5h10m`, with the time `5h10m 40m`), or empty if you finished it", l.title),
+                    Some(s) => format!("{}: the {} you stopped at and the time (`120 40m`), or empty if you finished it", l.title, s.place()),
+                    None => String::new(),
+                },
+                _ if l.reached.is_some() => format!("{}: a note on this part, if you like", l.title),
+                _ => format!("{}: a closing note or review, if you like", l.title),
+            };
+            draw_prompt(f, ui, area, rows, &prompt, &flow.input, " Log new ");
+        }
+    }
+}
+
+/// A prompt over the text being typed, with the buttons right under them.
+fn draw_prompt(f: &mut Frame, ui: &mut Ui, area: Rect, rows: &[Vec<Button>], prompt: &str, input: &str, title: &str) {
+    let buttons_h = rows.len() as u16 * 3;
+    let width = usize::from(area.width.saturating_sub(2).max(1));
+    let lines_of = |s: &str| (s.chars().count() / width + 1) as u16;
+    let prompt_h = (lines_of(prompt) + 1 + lines_of(input) + 2).min(area.height.saturating_sub(buttons_h));
+    let [prompt_a, buttons_a, _] = Layout::vertical([Constraint::Length(prompt_h), Constraint::Length(buttons_h), Constraint::Min(0)]).areas(area);
+    f.render_widget(
+        Paragraph::new(vec![Line::styled(prompt.to_string(), dim()), Line::default(), Line::raw(format!("{input}▏"))])
+            .wrap(Wrap { trim: false })
+            .block(chrome::block(title.to_string(), true)),
+        prompt_a,
+    );
+    draw_buttons(f, ui, buttons_a, rows);
 }
 
 fn draw_edit(f: &mut Frame, ui: &mut Ui, area: Rect) {
@@ -1078,6 +1303,7 @@ fn draw_edit(f: &mut Frame, ui: &mut Ui, area: Rect) {
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone as _;
     use ratatui::{Terminal, backend::TestBackend};
 
     use super::*;
@@ -1204,6 +1430,139 @@ mod tests {
         assert_ne!(new, entry);
         let n = ui.entry(new).unwrap();
         assert_eq!((n.phase(), n.num("page"), n.get("tend_previous").map(str::to_string)), (Some(Phase::InProgress), None, Some(format!("task:{entry}"))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn registry_types() -> Types {
+        let toml = r#"
+[apps.arrtui]
+description = "media"
+[apps.tend]
+description = "books"
+[types.film]
+app = "arrtui"
+area = "watching"
+description = "a film"
+action = ["arrtui", "act", "request", "film"]
+[types.book]
+app = "tend"
+area = "reading"
+description = "a book"
+action = ["tend", "act", "book"]
+split = "pages"
+"#;
+        let reg = tend::Registry::parse(toml, std::path::Path::new("test.toml")).unwrap();
+        Types { reg, error: None, feelings: media::DEFAULT_FEELINGS.iter().map(|f| f.to_string()).collect() }
+    }
+
+    fn typed(ui: &mut Ui, text: &str) {
+        for c in text.chars() {
+            press_key(ui, KeyCode::Char(c));
+        }
+    }
+
+    /// Tap the first cell showing `text`, as Termux sends a touch.
+    fn tap_on(ui: &mut Ui, text: &str) -> Option<Button> {
+        let s = screen(ui, 50, 40);
+        let (x, y) = s
+            .lines()
+            .enumerate()
+            .find_map(|(y, l)| l.find(text).map(|i| (l[..i].chars().count() as u16, y as u16)))
+            .unwrap_or_else(|| panic!("{text} not on screen:\n{s}"));
+        tap(ui, x, y)
+    }
+
+    /// forgelink's `J` from the phone, by taps: a film watched yesterday is logged finished on
+    /// that day with its feelings and review, at the logged stage so only its lookup runs; a
+    /// book read part-way is left open at its page with the part as a finished session.
+    #[test]
+    fn log_new_by_taps_finished_and_part_way() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!("jot-ui-{}", uuid::Uuid::new_v4()));
+        let mut store = rt.block_on(Store::open(&dir)).unwrap();
+        let cfg = Config { server_url: None, client_id: None, encryption_secret_file: None, data_dir: Some(dir.clone()), feelings: None };
+        let (tx, _rx) = mpsc::channel();
+        let mut ui = Ui::new(registry_types());
+        reload(&rt, &mut store, &mut ui);
+        ui.mode = Mode::Lists;
+
+        let b = tap_on(&mut ui, "Log new").unwrap();
+        press(&rt, &mut store, &cfg, &mut ui, b, &tx);
+        // Types in name order: book, film. One tap on film picks it and moves on.
+        let next = tap_on(&mut ui, "film").unwrap();
+        press(&rt, &mut store, &cfg, &mut ui, next, &tx);
+        assert!(screen(&mut ui, 50, 40).contains("The film's title"));
+        typed(&mut ui, "Heat (1995) @ yesterday");
+        let next = tap_on(&mut ui, "Next").unwrap();
+        press(&rt, &mut store, &cfg, &mut ui, next, &tx);
+        // A film counts nothing, so feelings come straight after the title. All 27 fit.
+        let s = screen(&mut ui, 50, 40);
+        for f in media::DEFAULT_FEELINGS {
+            assert!(s.contains(f), "{f} missing:\n{s}");
+        }
+        assert_eq!(tap_on(&mut ui, "awe"), None);
+        assert_eq!(tap_on(&mut ui, "excitement"), None);
+        let next = tap_on(&mut ui, "Next").unwrap();
+        press(&rt, &mut store, &cfg, &mut ui, next, &tx);
+        typed(&mut ui, "The diner scene");
+        let save = tap_on(&mut ui, "Save").unwrap();
+        assert_eq!(press(&rt, &mut store, &cfg, &mut ui, save, &tx), Pressed::Wrote);
+        let yesterday = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+        assert_eq!(ui.message, format!("Logged Heat (1995) on {}", yesterday.format("%a %d %b")));
+        assert!(matches!(ui.mode, Mode::Lists));
+        let heat = ui.entries.iter().find(|e| e.title() == "Heat (1995)").expect("logged");
+        assert!(heat.done);
+        assert_eq!(heat.get("tend_stage"), Some("logged"));
+        assert_eq!(heat.get("tend_type"), Some("film"));
+        assert_eq!(heat.get("project"), Some("life.watching.heat-1995"));
+        assert_eq!(heat.get("feelings"), Some("awe,excitement"));
+        assert!(heat.props.contains_key("tag_forgelink"), "forgelink's own tag, so its Lists and Diary read it");
+        let end = heat.get("end").and_then(|e| e.parse::<i64>().ok()).unwrap();
+        assert_eq!(chrono::Local.timestamp_opt(end, 0).unwrap().date_naive(), yesterday, "ended on the day it was watched");
+        assert_eq!(heat.notes.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(), ["The diner scene"]);
+
+        // A book read to p. 120 so far: open, at 120, with pp. 1–120 as a finished session.
+        press(&rt, &mut store, &cfg, &mut ui, Button::LogNew, &tx);
+        let next = tap_on(&mut ui, "book").unwrap();
+        press(&rt, &mut store, &cfg, &mut ui, next, &tx);
+        typed(&mut ui, "Dune");
+        press(&rt, &mut store, &cfg, &mut ui, Button::Next, &tx);
+        assert!(screen(&mut ui, 50, 40).contains("the page you stopped at"));
+        typed(&mut ui, "120 40m");
+        press(&rt, &mut store, &cfg, &mut ui, Button::Next, &tx);
+        press(&rt, &mut store, &cfg, &mut ui, Button::Next, &tx);
+        assert_eq!(press(&rt, &mut store, &cfg, &mut ui, Button::Save, &tx), Pressed::Wrote);
+        assert_eq!(ui.message, "Logged Dune: pp. 1–120 – it's in Lists to carry on");
+        let dune = ui.entries.iter().find(|e| e.title() == "Dune").expect("logged");
+        assert!(!dune.done);
+        assert_eq!((dune.num("page"), dune.finished, dune.get("tend_stage")), (Some(120), 1, Some("logged")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `@ yesterday` after where you stopped ends the session on that day.
+    #[test]
+    fn a_session_logged_for_yesterday_ends_yesterday() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!("jot-ui-{}", uuid::Uuid::new_v4()));
+        let mut store = rt.block_on(Store::open(&dir)).unwrap();
+        let entry = uuid::Uuid::new_v4();
+        let p = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
+        rt.block_on(store.apply(vec![Write::Create { uuid: entry, props: p(&[("description", "Dune"), ("project", "life.reading.dune"), ("tend_type", "book"), ("tend_stage", "task"), ("page", "142"), ("pages_total", "604")]) }])).unwrap();
+        let cfg = Config { server_url: None, client_id: None, encryption_secret_file: None, data_dir: Some(dir.clone()), feelings: None };
+        let (tx, _rx) = mpsc::channel();
+        let mut ui = Ui::new(registry_types());
+        reload(&rt, &mut store, &mut ui);
+        open(&mut ui, entry);
+        press(&rt, &mut store, &cfg, &mut ui, Button::Log, &tx);
+        typed(&mut ui, "230 45m @ yesterday");
+        for _ in 0..3 {
+            let b = ui.buttons()[0];
+            press(&rt, &mut store, &cfg, &mut ui, b, &tx);
+        }
+        let yesterday = chrono::Local::now().date_naive() - chrono::Duration::days(1);
+        assert_eq!(ui.message, format!("Dune: 230/604 pages on {}", yesterday.format("%a %d %b")));
+        let session = rt.block_on(store.replica_task_ended(entry)).unwrap();
+        assert_eq!(chrono::Local.timestamp_opt(session, 0).unwrap().date_naive(), yesterday);
         let _ = std::fs::remove_dir_all(dir);
     }
 
